@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { AppNav } from '@/components/AppNav';
 import { formatInr } from '@/lib/money';
@@ -272,7 +273,12 @@ export default function MembersPage() {
               <div key={m.id} className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <p className="font-medium text-slate-900">{m.full_name}</p>
+                    <Link
+                      href={`/members/${m.id}`}
+                      className="font-medium text-slate-900 hover:underline"
+                    >
+                      {m.full_name}
+                    </Link>
                     <p className="text-xs text-slate-600">{m.phone_e164}</p>
                     {m.plan_name && (
                       <p className="mt-1 text-xs text-slate-600">

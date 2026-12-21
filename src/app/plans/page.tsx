@@ -61,6 +61,33 @@ export default function PlansPage() {
     await loadPlans();
   }
 
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDays, setEditDays] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+
+  async function onSaveEdit(planId: string) {
+    setError(null);
+    setStatus(null);
+    const res = await fetch(`/api/v1/plans/${planId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: editName,
+        durationDays: Number.parseInt(editDays, 10),
+        priceRupees: editPrice,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setError(data.error ?? 'Could not update plan');
+      return;
+    }
+    setEditingId(null);
+    setStatus('Plan updated.');
+    await loadPlans();
+  }
+
   async function toggleActive(plan: Plan) {
     const res = await fetch(`/api/v1/plans/${plan.id}`, {
       method: 'PATCH',
@@ -121,28 +148,72 @@ export default function PlansPage() {
             plans.map((p) => (
               <div
                 key={p.id}
-                className="flex items-center justify-between rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200"
+                className="space-y-2 rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200"
               >
-                <div>
-                  <p className="font-medium text-slate-900">
-                    {p.name}{' '}
-                    {!p.is_active && (
-                      <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500">
-                        Inactive
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-xs text-slate-600">
-                    {p.duration_days} days · {formatInr(p.price_paise)}
-                  </p>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="font-medium text-slate-900">
+                      {p.name}{' '}
+                      {!p.is_active && (
+                        <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500">
+                          Inactive
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-xs text-slate-600">
+                      {p.duration_days} days · {formatInr(p.price_paise)}
+                    </p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(editingId === p.id ? null : p.id);
+                        setEditName(p.name);
+                        setEditDays(String(p.duration_days));
+                        setEditPrice((Number(p.price_paise) / 100).toString());
+                      }}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleActive(p)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {p.is_active ? 'Deactivate' : 'Activate'}
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => toggleActive(p)}
-                  className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  {p.is_active ? 'Deactivate' : 'Activate'}
-                </button>
+                {editingId === p.id && (
+                  <div className="grid gap-2 pt-1 sm:grid-cols-4">
+                    <input
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      value={editDays}
+                      onChange={(e) => setEditDays(e.target.value)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+                    />
+                    <input
+                      value={editPrice}
+                      onChange={(e) => setEditPrice(e.target.value)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onSaveEdit(p.id)}
+                      className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
               </div>
             ))
           )}
