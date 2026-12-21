@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { AppNav } from '@/components/AppNav';
 
 interface GymProfile {
   id: string;
@@ -73,29 +74,62 @@ export default function GymSetupPage() {
     router.push('/login');
   }
 
+  async function onLogoUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setStatus(null);
+    const bytes = await file.arrayBuffer();
+    const res = await fetch('/api/v1/gym/logo', {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: bytes,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setError(data.error ?? 'Logo upload failed');
+      return;
+    }
+    setStatus('Gym logo uploaded and validated.');
+  }
+
   if (!gym && !error) {
-    return <p className="text-sm text-slate-600">Loading gym workspace...</p>;
+    return (
+      <div>
+        <AppNav />
+        <p className="text-sm text-slate-600">Loading gym workspace...</p>
+      </div>
+    );
   }
 
   return (
-    <section className="space-y-5 rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold">Gym Setup</h1>
-          {gym && (
-            <p className="text-xs text-slate-500">
-              Mode: {gym.operating_mode} · Timezone: {gym.timezone} · Currency: {gym.currency_code}
-            </p>
-          )}
+    <div>
+      <AppNav />
+      <section className="space-y-5 rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-xl font-semibold">Gym Setup</h1>
+            {gym && (
+              <p className="text-xs text-slate-500">
+                Mode: {gym.operating_mode} · Timezone: {gym.timezone} · Currency: {gym.currency_code}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Log out
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onLogout}
-          className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          Log out
-        </button>
-      </div>
+
+        <div className="rounded-xl bg-slate-50 p-3">
+          <label className="mb-1 block text-xs font-medium text-slate-700">
+            Gym logo (PNG / JPEG / WEBP, max 256 KB, SVG rejected)
+          </label>
+          <input type="file" accept="image/png,image/jpeg,image/webp" onChange={onLogoUpload} className="text-xs" />
+        </div>
 
       <form onSubmit={onSave} className="space-y-4">
         <div>
@@ -155,5 +189,6 @@ export default function GymSetupPage() {
         </button>
       </form>
     </section>
+    </div>
   );
 }

@@ -25,7 +25,7 @@ export default function LoginPage() {
         setError(data.error ?? 'Login failed');
         return;
       }
-      router.push('/setup');
+      router.push('/dashboard');
     } catch {
       setError('Network error. Please try again.');
     } finally {
