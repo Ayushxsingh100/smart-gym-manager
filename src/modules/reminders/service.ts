@@ -32,7 +32,8 @@ export async function listFollowUps(gymId: string, opts: { status?: string } = {
        JOIN members m ON m.gym_id = f.gym_id AND m.id = f.member_id
        JOIN memberships ms ON ms.gym_id = f.gym_id AND ms.id = f.membership_id
        WHERE f.gym_id = $1 ${statusClause}
-       ORDER BY f.scheduled_for_date DESC, lower(m.full_name) ASC`,
+       ORDER BY f.scheduled_for_date DESC, lower(m.full_name) ASC
+       LIMIT 500`,
       params
     );
 

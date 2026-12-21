@@ -41,7 +41,8 @@ export async function listFees(gymId: string, opts: { status?: string } = {}) {
        JOIN members m ON m.gym_id = fo.gym_id AND m.id = fo.member_id
        JOIN memberships ms ON ms.gym_id = fo.gym_id AND ms.id = fo.membership_id
        WHERE fo.gym_id = $1 ${statusClause}
-       ORDER BY fo.due_date DESC, lower(m.full_name) ASC`,
+       ORDER BY fo.due_date DESC, lower(m.full_name) ASC
+       LIMIT 500`,
       params
     );
 

@@ -196,7 +196,8 @@ export async function listMembers(
        WHERE m.gym_id = $1
          ${opts.includeArchived ? '' : 'AND m.is_archived = FALSE'}
          ${searchClause}
-       ORDER BY lower(m.full_name) ASC`,
+       ORDER BY lower(m.full_name) ASC
+       LIMIT 500`,
       params
     );
 
