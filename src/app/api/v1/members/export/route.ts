@@ -7,7 +7,7 @@ export async function GET() {
   const session = await requireSession();
   if (isNextResponse(session)) return session;
 
-  const members = await listMembers(session.gymId, { includeArchived: true });
+  const members = await listMembers(session.gymId, { includeArchived: true, limit: 5000 });
   const csv = buildCsvDocument(
     ['Full Name', 'Phone (E.164)', 'Plan', 'Start Date', 'End Date', 'Status', 'Fee Status', 'Archived'],
     members.map((m) => [

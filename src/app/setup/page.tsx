@@ -69,11 +69,6 @@ export default function GymSetupPage() {
     setStatus('Gym profile saved.');
   }
 
-  async function onLogout() {
-    await fetch('/api/v1/auth/logout', { method: 'POST' });
-    router.push('/login');
-  }
-
   async function onLogoUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -106,22 +101,13 @@ export default function GymSetupPage() {
     <div>
       <AppNav />
       <section className="space-y-5 rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-semibold">Gym Setup</h1>
-            {gym && (
-              <p className="text-xs text-slate-500">
-                Mode: {gym.operating_mode} · Timezone: {gym.timezone} · Currency: {gym.currency_code}
-              </p>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            Log out
-          </button>
+        <div>
+          <h1 className="text-xl font-semibold">Gym Setup</h1>
+          {gym && (
+            <p className="text-xs text-slate-500">
+              Mode: {gym.operating_mode} · Timezone: {gym.timezone} · Currency: {gym.currency_code}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl bg-slate-50 p-3">

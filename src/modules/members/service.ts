@@ -153,16 +153,19 @@ export function buildCsvPreviewFromRows(params: {
 
 export async function listMembers(
   gymId: string,
-  opts: { search?: string; status?: string; includeArchived?: boolean } = {}
+  opts: { search?: string; status?: string; includeArchived?: boolean; limit?: number } = {}
 ) {
   return withTenantTx('app', gymId, async (client) => {
     const search = opts.search?.trim().toLowerCase() ?? '';
+    const safeLimit = Math.min(Math.max(opts.limit ?? 500, 1), 5000);
     const params: unknown[] = [gymId];
     let searchClause = '';
     if (search) {
       params.push(`%${search}%`);
       searchClause = `AND (lower(m.full_name) LIKE $2 OR m.phone_e164 LIKE $2 OR lower(COALESCE(m.member_code, '')) LIKE $2)`;
     }
+    params.push(safeLimit);
+    const limitParam = `$${params.length}`;
 
     const res = await client.query(
       `SELECT
@@ -197,7 +200,7 @@ export async function listMembers(
          ${opts.includeArchived ? '' : 'AND m.is_archived = FALSE'}
          ${searchClause}
        ORDER BY lower(m.full_name) ASC
-       LIMIT 500`,
+       LIMIT ${limitParam}`,
       params
     );
 
@@ -469,6 +472,9 @@ export async function commitMemberCsvImport(gymId: string, actorUserId: string, 
       existingPhonesE164: new Set(phonesRes.rows.map((r) => String(r.phone_e164))),
     });
 
+    if (preview.totalRows === 0) {
+      throw new Error('CSV import aborted: no member rows found');
+    }
     if (preview.errorRows > 0) {
       throw new Error(`CSV import aborted: ${preview.errorRows} row(s) have validation errors`);
     }

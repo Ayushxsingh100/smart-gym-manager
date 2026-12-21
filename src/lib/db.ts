@@ -1,4 +1,9 @@
-import { Pool, type PoolClient } from 'pg';
+import { Pool, types, type PoolClient } from 'pg';
+
+// P0 fix: Return PostgreSQL DATE columns (OID 1082) verbatim as 'YYYY-MM-DD'
+// strings instead of JS Date objects in local timezone (prevents String(d).slice(0,10)
+// returning "Mon Dec 21" and prevents UTC off-by-one shifts).
+types.setTypeParser(1082, (val: string) => val);
 
 export type DbRoleName = 'app' | 'auth' | 'worker' | 'provision' | 'migrator';
 

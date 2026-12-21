@@ -67,7 +67,8 @@ export async function getCurrentHourInTimezone(nowInstant: Date, timeZone = 'Asi
  */
 export async function enqueueMissingDailyJobs(nowInstant: Date = new Date()): Promise<number> {
   const pool = getPool('worker');
-  const gymsRes = await pool.query('SELECT id, timezone FROM gyms');
+  // Uses narrow SECURITY DEFINER function so sgm_worker can schedule across gyms under FORCE RLS
+  const gymsRes = await pool.query('SELECT id, timezone FROM worker_list_gyms_for_scheduling()');
   let enqueued = 0;
 
   for (const gym of gymsRes.rows) {
@@ -160,8 +161,8 @@ export async function executeClaimedJob(job: ClaimedJob, workerId: string, nowIn
     } else if (job.job_type === 'daily_business_summary' && job.gym_id && job.business_date) {
       metrics = await runDailySummaryTx(client, job.gym_id, job.business_date, nowInstant);
     } else if (job.job_type === 'session_cleanup') {
-      const del = await client.query('DELETE FROM sessions WHERE expires_at < NOW()');
-      metrics = { deleted_sessions: del.rowCount ?? 0 };
+      const del = await client.query('SELECT worker_cleanup_expired_sessions() AS deleted_sessions');
+      metrics = { deleted_sessions: Number(del.rows[0]?.deleted_sessions ?? 0) };
     }
 
     // Fenced completion guard inside the same transaction

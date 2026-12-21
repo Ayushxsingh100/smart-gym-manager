@@ -150,8 +150,12 @@ export default function MemberDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memberId]);
 
-  const currentMembership = memberships.find((m) => !m.has_successor) ?? memberships[0] ?? null;
   const scheduledMembership = memberships.find((m) => m.effective_status === 'scheduled') ?? null;
+  const currentMembership =
+    memberships.find((m) => m.effective_status === 'active' || m.effective_status === 'expiring') ??
+    memberships.find((m) => !m.has_successor && m.effective_status !== 'scheduled') ??
+    memberships[0] ??
+    null;
   const reversedPaymentIds = new Set(
     payments.filter((p) => p.entry_type === 'reversal' && p.reverses_payment_id).map((p) => p.reverses_payment_id!)
   );
@@ -390,6 +394,30 @@ export default function MemberDetailPage() {
                     </button>
                   </form>
                 )}
+              </section>
+            )}
+
+            {/* Upcoming Scheduled Membership (early renewal preserved cleanly alongside current) */}
+            {scheduledMembership && scheduledMembership.id !== currentMembership?.id && (
+              <section className="space-y-2 rounded-2xl bg-blue-50/60 p-5 shadow-sm ring-1 ring-blue-200">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-blue-950">Upcoming Scheduled Membership</h2>
+                    <p className="text-sm text-blue-900">
+                      {scheduledMembership.plan_name_snapshot} ({scheduledMembership.duration_days_snapshot} days)
+                    </p>
+                    <p className="text-xs text-blue-800">
+                      Starts {scheduledMembership.start_date} → Ends {scheduledMembership.end_date} (inclusive)
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-medium text-blue-800">
+                    Scheduled
+                  </span>
+                </div>
+                <p className="text-xs text-blue-900">
+                  Fee Paid: {formatInr(scheduledMembership.amount_paid_paise ?? '0')} /{' '}
+                  {formatInr(scheduledMembership.amount_due_paise ?? '0')} ({scheduledMembership.fee_status})
+                </p>
               </section>
             )}
 
