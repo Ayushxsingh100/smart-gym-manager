@@ -351,7 +351,8 @@ CREATE TABLE login_rate_limits (
 );
 
 -- Dynamic effective membership view (never relies solely on stale stored status)
-CREATE OR REPLACE VIEW v_memberships_effective AS
+CREATE OR REPLACE VIEW v_memberships_effective
+WITH (security_invoker = true) AS
 SELECT
     m.*,
     g.timezone,

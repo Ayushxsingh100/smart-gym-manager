@@ -1,0 +1,7 @@
+# Mission 3.0 — Defect Log
+
+| ID | Severity | Component | Defect Found | Root Cause | Resolution | Status |
+|---|---|---|---|---|---|---|
+| **M3-01** | **P0 CRITICAL** | `db/migrations/001_initial_schema.sql` (`v_memberships_effective`) | View could bypass PostgreSQL Row-Level Security (RLS) when queried by `sgm_app` or `sgm_worker` because PostgreSQL 15+ views execute as the **view owner** (`sgm_migrator`) by default. | Missing `WITH (security_invoker = true)` on `CREATE OR REPLACE VIEW v_memberships_effective`. | Added `WITH (security_invoker = true)` in `001_initial_schema.sql` **AND** created forward-only migration `003_security_invoker_view.sql` (`ALTER VIEW v_memberships_effective SET (security_invoker = true);`). | **FIXED** (pending live PG verification) |
+| **M3-02** | P1 (Blocker) | Local dev environment | PostgreSQL 15+ is not installed on this Windows machine; live DB/RLS/E2E/backup tests cannot run. | System install requires owner/admin participation. | Documented exact `winget` setup steps in `OPERATOR_MANUAL.md` and `MISSION_3_FINAL_REPORT.md`. | **BLOCKED (Owner Action)** |
+| **M3-03** | Medium | Dependencies | Residual `next@15.5.31` (mod) + transitive `postcss` (high) advisories; dev-only `vitest@3.2.7` / `tinypool` (crit). | Fixes require semver major upgrades (`next@16`, `vitest@5`). | Documented reachability & mitigation in `MISSION_3_SECURITY_RESULTS.md`. | **OPEN (Tracked)** |

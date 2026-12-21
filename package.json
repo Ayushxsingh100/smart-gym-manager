@@ -14,7 +14,8 @@
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "db:migrate": "tsx src/scripts/migrate.ts",
-    "cli:provision": "tsx src/scripts/provision-gym.ts"
+    "cli:provision": "tsx src/scripts/provision-gym.ts",
+    "demo:seed": "tsx src/scripts/seed-demo.ts"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
