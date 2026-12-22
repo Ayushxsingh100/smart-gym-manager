@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { isNextResponse, isValidUuid, requireJsonMutation } from '@/lib/api-guard';
-import { NotFoundError, recordManualPayment } from '@/modules/fees/service';
+import { ConflictError, NotFoundError, recordManualPayment } from '@/modules/fees/service';
 
 const schema = z.object({
   amountRupees: z.string().trim().regex(/^[0-9]+(\.[0-9]{1,2})?$/),
@@ -36,6 +36,9 @@ export async function POST(
   } catch (err) {
     if (err instanceof NotFoundError) {
       return NextResponse.json({ error: err.message }, { status: 404 });
+    }
+    if (err instanceof ConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
     }
     return NextResponse.json({ error: err instanceof Error ? err.message : 'Payment failed' }, { status: 400 });
   }

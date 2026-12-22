@@ -1,6 +1,9 @@
 import os from 'node:os';
+import { loadEnvFile } from './lib/env';
 import { closeAllPools } from '@/lib/db';
 import { claimNextJob, enqueueMissingDailyJobs, executeClaimedJob } from './automation/worker';
+
+loadEnvFile();
 
 const POLL_INTERVAL_MS = 30_000;
 const workerId = `${os.hostname()}-${process.pid}`;

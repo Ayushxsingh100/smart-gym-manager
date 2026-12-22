@@ -87,17 +87,26 @@ export async function recordManualPayment(
   }
 
   return withTenantTx('app', gymId, async (client) => {
-    // Idempotency replay check
+    // Idempotency replay check (Fix 5: validate payload matches original request)
     const existing = await client.query(
       `SELECT id, fee_obligation_id, amount_paise, payment_date, entry_type
        FROM payment_records WHERE gym_id = $1 AND idempotency_key = $2`,
       [gymId, input.idempotencyKey]
     );
     if (existing.rows[0]) {
+      const row = existing.rows[0];
+      const matches =
+        String(row.fee_obligation_id) === input.feeId &&
+        String(row.entry_type) === 'manual_payment' &&
+        BigInt(String(row.amount_paise)) === amountPaise &&
+        String(row.payment_date).slice(0, 10) === input.paymentDate;
+      if (!matches) {
+        throw new ConflictError('Idempotency key already used for a different payment request');
+      }
       return {
         replayed: true,
-        paymentId: String(existing.rows[0].id),
-        amountPaise: serializePaise(String(existing.rows[0].amount_paise)),
+        paymentId: String(row.id),
+        amountPaise: serializePaise(String(row.amount_paise)),
       };
     }
 
@@ -188,6 +197,29 @@ export async function reversePayment(
   }
 
   return withTenantTx('app', gymId, async (client) => {
+    // Idempotency replay check for reversals (Fix 5)
+    const replayRes = await client.query(
+      `SELECT id, reverses_payment_id, amount_paise, reversal_reason, entry_type
+       FROM payment_records WHERE gym_id = $1 AND idempotency_key = $2`,
+      [gymId, input.idempotencyKey]
+    );
+    if (replayRes.rows[0]) {
+      const row = replayRes.rows[0];
+      if (
+        String(row.entry_type) !== 'reversal' ||
+        String(row.reverses_payment_id) !== input.paymentId ||
+        String(row.reversal_reason ?? '') !== reason
+      ) {
+        throw new ConflictError('Idempotency key already used for a different reversal request');
+      }
+      return {
+        replayed: true,
+        reversalId: String(row.id),
+        reversesPaymentId: String(row.reverses_payment_id),
+        reversalAmountPaise: serializePaise(String(row.amount_paise)),
+      };
+    }
+
     const gymRes = await client.query('SELECT timezone FROM gyms WHERE id = $1', [gymId]);
     const todayIst = getBusinessDate(new Date(), String(gymRes.rows[0]!.timezone));
 
@@ -303,19 +335,26 @@ export async function renewMembership(
   }
 ) {
   return withTenantTx('app', gymId, async (client) => {
-    // Independent renewal idempotency check
+    // Independent renewal idempotency check (Fix 5: verify request parameters match)
     const replayRes = await client.query(
-      `SELECT id, start_date, end_date, status, renewal_type
+      `SELECT id, previous_membership_id, plan_id, start_date, end_date, status, renewal_type
        FROM memberships WHERE gym_id = $1 AND renewal_idempotency_key = $2`,
       [gymId, input.renewalIdempotencyKey]
     );
     if (replayRes.rows[0]) {
+      const row = replayRes.rows[0];
+      if (
+        String(row.previous_membership_id) !== input.membershipId ||
+        String(row.plan_id) !== input.planId
+      ) {
+        throw new ConflictError('Renewal idempotency key already used for a different renewal request');
+      }
       return {
         replayed: true,
-        membershipId: String(replayRes.rows[0].id),
-        startDate: String(replayRes.rows[0].start_date).slice(0, 10),
-        endDate: String(replayRes.rows[0].end_date).slice(0, 10),
-        status: String(replayRes.rows[0].status),
+        membershipId: String(row.id),
+        startDate: String(row.start_date).slice(0, 10),
+        endDate: String(row.end_date).slice(0, 10),
+        status: String(row.status),
       };
     }
 

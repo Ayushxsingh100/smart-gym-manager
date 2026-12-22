@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { AppNav } from '@/components/AppNav';
 import { formatInr } from '@/lib/money';
@@ -23,6 +23,8 @@ export default function FeesPage() {
   const [fees, setFees] = useState<FeeRow[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
   const [amounts, setAmounts] = useState<Record<string, string>>({});
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const payKeysRef = useRef<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -45,27 +47,36 @@ export default function FeesPage() {
 
   async function onRecordPayment(fee: FeeRow) {
     const amountRupees = amounts[fee.id]?.trim();
-    if (!amountRupees) return;
+    if (!amountRupees || submittingId === fee.id) return;
     setError(null);
     setStatus(null);
-    const res = await fetch(`/api/v1/fees/${fee.id}/payments`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        amountRupees,
-        paymentDate: new Date().toISOString().slice(0, 10),
-        paymentMethodNote: 'manual_owner_confirmed',
-        idempotencyKey: `ui-${fee.id}-${Date.now()}`,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Payment failed');
-      return;
+    setSubmittingId(fee.id);
+    const keyScope = `${fee.id}:${amountRupees}`;
+    const idempotencyKey =
+      payKeysRef.current[keyScope] ?? (payKeysRef.current[keyScope] = `ui-pay-${crypto.randomUUID()}`);
+    try {
+      const res = await fetch(`/api/v1/fees/${fee.id}/payments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amountRupees,
+          paymentDate: new Date().toISOString().slice(0, 10),
+          paymentMethodNote: 'manual_owner_confirmed',
+          idempotencyKey,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? 'Payment failed');
+        return;
+      }
+      delete payKeysRef.current[keyScope];
+      setAmounts((prev) => ({ ...prev, [fee.id]: '' }));
+      setStatus(`Recorded payment for ${fee.member_name}. Status: ${data.feeStatus}.`);
+      await load();
+    } finally {
+      setSubmittingId(null);
     }
-    setAmounts((prev) => ({ ...prev, [fee.id]: '' }));
-    setStatus(`Recorded payment for ${fee.member_name}. Status: ${data.feeStatus}.`);
-    await load();
   }
 
   return (

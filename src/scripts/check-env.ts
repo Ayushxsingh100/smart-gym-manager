@@ -5,7 +5,10 @@
  * Usage:
  *   npm run env:check
  */
+import { loadEnvFile } from '../lib/env';
 import { getConfiguredScryptParams } from '../modules/auth/password';
+
+loadEnvFile();
 
 const REQUIRED_ENV = [
   'DATABASE_URL_APP',

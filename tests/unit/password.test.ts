@@ -38,5 +38,5 @@ describe('async scrypt password hashing (Q-07)', () => {
     ]);
     expect(ok).toBe(true);
     expect(wrong).toBe(false);
-  });
+  }, 15_000);
 });

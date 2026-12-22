@@ -13,10 +13,12 @@
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
+    "db:bootstrap": "tsx src/scripts/bootstrap-db.ts",
     "db:migrate": "tsx src/scripts/migrate.ts",
     "env:check": "tsx src/scripts/check-env.ts",
     "cli:provision": "tsx src/scripts/provision-gym.ts",
-    "demo:seed": "tsx src/scripts/seed-demo.ts"
+    "demo:seed": "tsx src/scripts/seed-demo.ts",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -27,6 +29,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.1.0",
     "@types/node": "^22.15.0",
     "@types/pg": "^8.11.0",

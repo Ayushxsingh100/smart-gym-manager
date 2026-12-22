@@ -6,12 +6,15 @@
  * Usage:
  *   npx tsx src/scripts/seed-demo.ts --confirm-demo
  */
+import { loadEnvFile } from '../lib/env';
 import { addDays, calculateInclusiveEndDate, getBusinessDate } from '../lib/dates';
 import { closeAllPools, getPool, withTenantTx } from '../lib/db';
 import { generateOpaqueToken, generateUuid, hashToken } from '../modules/auth/tokens';
 import { createPlan } from '../modules/plans/service';
 import { registerMemberWithPlan } from '../modules/members/service';
 import { recordManualPayment, renewMembership } from '../modules/fees/service';
+
+loadEnvFile();
 
 async function main() {
   if (!process.argv.includes('--confirm-demo')) {

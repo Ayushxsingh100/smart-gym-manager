@@ -10,8 +10,11 @@
  * SECURITY: Only the SHA-256 hash of the token is stored in PostgreSQL.
  * The raw single-use token is printed once to stdout for out-of-band delivery.
  */
+import { loadEnvFile } from '../lib/env';
 import { closeAllPools, getPool } from '../lib/db';
 import { generateOpaqueToken, generateUuid, hashToken } from '../modules/auth/tokens';
+
+loadEnvFile();
 
 function getArg(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);

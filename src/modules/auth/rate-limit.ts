@@ -29,20 +29,20 @@ export async function recordFailedLoginAttempt(key: string): Promise<void> {
 
   await getPool('auth').query(
     `INSERT INTO login_rate_limits (bucket_key, attempt_count, window_start, blocked_until)
-     VALUES ($1, 1, $2, NULL)
+     VALUES ($1::text, 1, $2::timestamptz, NULL::timestamptz)
      ON CONFLICT (bucket_key) DO UPDATE SET
        attempt_count = CASE
-         WHEN login_rate_limits.window_start < $3 THEN 1
+         WHEN login_rate_limits.window_start < $3::timestamptz THEN 1
          ELSE login_rate_limits.attempt_count + 1
        END,
        window_start = CASE
-         WHEN login_rate_limits.window_start < $3 THEN $2
+         WHEN login_rate_limits.window_start < $3::timestamptz THEN $2::timestamptz
          ELSE login_rate_limits.window_start
        END,
        blocked_until = CASE
-         WHEN (CASE WHEN login_rate_limits.window_start < $3 THEN 1 ELSE login_rate_limits.attempt_count + 1 END) >= $4
-           THEN $5
-         ELSE NULL
+         WHEN (CASE WHEN login_rate_limits.window_start < $3::timestamptz THEN 1 ELSE login_rate_limits.attempt_count + 1 END) >= $4::integer
+           THEN $5::timestamptz
+         ELSE NULL::timestamptz
        END`,
     [bucketKey, now.toISOString(), windowCutoff.toISOString(), MAX_ATTEMPTS, blockedUntil.toISOString()]
   );
@@ -51,7 +51,7 @@ export async function recordFailedLoginAttempt(key: string): Promise<void> {
 export async function clearLoginRateLimit(key: string): Promise<void> {
   const bucketKey = hashToken(key);
   await getPool('auth').query(
-    'UPDATE login_rate_limits SET attempt_count = 0, blocked_until = NULL WHERE bucket_key = $1',
+    'UPDATE login_rate_limits SET attempt_count = 0, blocked_until = NULL::timestamptz WHERE bucket_key = $1::text',
     [bucketKey]
   );
 }

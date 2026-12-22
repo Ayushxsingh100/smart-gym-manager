@@ -17,12 +17,13 @@ export async function getLiveDashboard(gymId: string, opts: { fromDate?: string;
 
     const statusRes = await client.query(
       `SELECT
-         COUNT(*) FILTER (WHERE effective_status IN ('active', 'expiring'))::int AS active_members,
-         COUNT(*) FILTER (WHERE effective_status = 'scheduled')::int AS scheduled_members,
-         COUNT(*) FILTER (WHERE effective_status = 'expiring')::int AS expiring_members,
-         COUNT(*) FILTER (WHERE effective_status = 'expired')::int AS expired_members
-       FROM v_memberships_effective
-       WHERE gym_id = $1`,
+         COUNT(*) FILTER (WHERE v.effective_status IN ('active', 'expiring'))::int AS active_members,
+         COUNT(*) FILTER (WHERE v.effective_status = 'scheduled')::int AS scheduled_members,
+         COUNT(*) FILTER (WHERE v.effective_status = 'expiring')::int AS expiring_members,
+         COUNT(*) FILTER (WHERE v.effective_status = 'expired')::int AS expired_members
+       FROM v_memberships_effective v
+       JOIN members m ON m.gym_id = v.gym_id AND m.id = v.member_id
+       WHERE v.gym_id = $1 AND m.is_archived = FALSE`,
       [gymId]
     );
 
@@ -50,8 +51,9 @@ export async function getLiveDashboard(gymId: string, opts: { fromDate?: string;
 
     const pendingFollowUpsRes = await client.query(
       `SELECT COUNT(*)::int AS total
-       FROM follow_up_tasks
-       WHERE gym_id = $1 AND status IN ('pending', 'whatsapp_opened')`,
+       FROM follow_up_tasks f
+       JOIN members m ON m.gym_id = f.gym_id AND m.id = f.member_id
+       WHERE f.gym_id = $1 AND m.is_archived = FALSE AND f.status IN ('pending', 'whatsapp_opened')`,
       [gymId]
     );
 

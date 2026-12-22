@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { loadEnvFile } from '../lib/env';
 import { closeAllPools, getPool } from '../lib/db';
+
+loadEnvFile();
 
 async function main() {
   const pool = getPool('migrator');

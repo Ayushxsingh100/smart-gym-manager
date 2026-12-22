@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AppNav } from '@/components/AppNav';
 import { formatInr } from '@/lib/money';
 
@@ -103,6 +103,12 @@ export default function MemberDetailPage() {
   // Reversal form
   const [reversingId, setReversingId] = useState<string | null>(null);
   const [reversalReason, setReversalReason] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
+  const opKeysRef = useRef<Record<string, string>>({});
+
+  function getStableKey(scope: string, prefix: string): string {
+    return opKeysRef.current[scope] ?? (opKeysRef.current[scope] = `${prefix}-${crypto.randomUUID()}`);
+  }
 
   async function loadAll() {
     setLoading(true);
@@ -189,62 +195,77 @@ export default function MemberDetailPage() {
 
   async function onRecordPayment(e: FormEvent) {
     e.preventDefault();
-    if (!currentMembership?.fee_id) return;
+    if (!currentMembership?.fee_id || busyAction) return;
     setError(null);
     setStatus(null);
-    const res = await fetch(`/api/v1/fees/${currentMembership.fee_id}/payments`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        amountRupees: payAmount,
-        paymentDate: new Date().toISOString().slice(0, 10),
-        paymentMethodNote: payMethod,
-        idempotencyKey: `ui-pay-${currentMembership.fee_id}-${Date.now()}`,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Payment failed');
-      return;
+    setBusyAction(true);
+    const keyScope = `pay:${currentMembership.fee_id}:${payAmount.trim()}`;
+    try {
+      const res = await fetch(`/api/v1/fees/${currentMembership.fee_id}/payments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amountRupees: payAmount,
+          paymentDate: new Date().toISOString().slice(0, 10),
+          paymentMethodNote: payMethod,
+          idempotencyKey: getStableKey(keyScope, 'ui-pay'),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? 'Payment failed');
+        return;
+      }
+      delete opKeysRef.current[keyScope];
+      setPayAmount('');
+      setStatus(`Payment recorded. Fee status: ${data.feeStatus}.`);
+      await loadAll();
+    } finally {
+      setBusyAction(false);
     }
-    setPayAmount('');
-    setStatus(`Payment recorded. Fee status: ${data.feeStatus}.`);
-    await loadAll();
   }
 
   async function onRenew(e: FormEvent) {
     e.preventDefault();
-    if (!currentMembership) return;
+    if (!currentMembership || busyAction) return;
     if (!window.confirm('Confirm membership renewal for this member?')) return;
     setError(null);
     setStatus(null);
-    const res = await fetch(`/api/v1/memberships/${currentMembership.id}/renew`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        planId: renewPlanId,
-        renewalIdempotencyKey: `ui-renew-${currentMembership.id}-${Date.now()}`,
-        approvedStartDate: currentMembership.effective_status === 'expired' ? renewStartDate : undefined,
-        paymentRupees: renewPaid.trim() || undefined,
-        deferredFeeApproved: deferredApproved,
-        deferredFeeNote: deferredApproved ? deferredNote.trim() : undefined,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Renewal failed');
-      return;
+    setBusyAction(true);
+    const keyScope = `renew:${currentMembership.id}:${renewPlanId}`;
+    try {
+      const res = await fetch(`/api/v1/memberships/${currentMembership.id}/renew`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: renewPlanId,
+          renewalIdempotencyKey: getStableKey(keyScope, 'ui-renew'),
+          approvedStartDate: currentMembership.effective_status === 'expired' ? renewStartDate : undefined,
+          paymentRupees: renewPaid.trim() || undefined,
+          deferredFeeApproved: deferredApproved,
+          deferredFeeNote: deferredApproved ? deferredNote.trim() : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? 'Renewal failed');
+        return;
+      }
+      delete opKeysRef.current[keyScope];
+      setRenewPaid('');
+      setDeferredApproved(false);
+      setDeferredNote('');
+      setStatus(
+        `Renewed (${data.renewalType}): ${data.startDate} → ${data.endDate} (status: ${data.status}). Cancelled ${data.cancelledFollowUps ?? 0} obsolete reminder(s).`
+      );
+      await loadAll();
+    } finally {
+      setBusyAction(false);
     }
-    setRenewPaid('');
-    setDeferredApproved(false);
-    setDeferredNote('');
-    setStatus(
-      `Renewed (${data.renewalType}): ${data.startDate} → ${data.endDate} (status: ${data.status}). Cancelled ${data.cancelledFollowUps ?? 0} obsolete reminder(s).`
-    );
-    await loadAll();
   }
 
   async function onConfirmReversal(paymentId: string) {
+    if (busyAction) return;
     if (!reversalReason.trim()) {
       setError('Please enter a reason for reversing this payment.');
       return;
@@ -252,23 +273,30 @@ export default function MemberDetailPage() {
     if (!window.confirm('Reverse this payment permanently in the audit ledger?')) return;
     setError(null);
     setStatus(null);
-    const res = await fetch(`/api/v1/payments/${paymentId}/reverse`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        reason: reversalReason.trim(),
-        idempotencyKey: `ui-rev-${paymentId}-${Date.now()}`,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Reversal failed');
-      return;
+    setBusyAction(true);
+    const keyScope = `rev:${paymentId}:${reversalReason.trim()}`;
+    try {
+      const res = await fetch(`/api/v1/payments/${paymentId}/reverse`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reason: reversalReason.trim(),
+          idempotencyKey: getStableKey(keyScope, 'ui-rev'),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? 'Reversal failed');
+        return;
+      }
+      delete opKeysRef.current[keyScope];
+      setReversingId(null);
+      setReversalReason('');
+      setStatus('Payment reversed with audited reversal entry.');
+      await loadAll();
+    } finally {
+      setBusyAction(false);
     }
-    setReversingId(null);
-    setReversalReason('');
-    setStatus('Payment reversed with audited reversal entry.');
-    await loadAll();
   }
 
   return (
