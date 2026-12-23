@@ -1,5 +1,5 @@
 /**
- * Pure calendar date arithmetic for Smart Gym Manager.
+ * Pure calendar date arithmetic for GymNiti.
  * Never uses UTC midnight timestamps for membership period calculations (FR-08).
  */
 

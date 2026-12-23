@@ -3,8 +3,33 @@
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AppNav } from '@/components/AppNav';
+import { AppShell } from '@/components/AppShell';
+import {
+  IcoChevLeft,
+  IcoChevRight,
+  IcoClose,
+  IcoEdit,
+  IcoPhone,
+} from '@/components/GymNitiIcons';
+import { DaysDial, PlanDisc } from '@/components/GymNitiPlates';
+import {
+  CollectSheet,
+  OkSheet,
+  ToastBanner,
+  type CollectTarget,
+} from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
+import {
+  addDaysIso,
+  daysDiffIso,
+  formatLongDateYear,
+  formatPhoneNice,
+  formatShortDate,
+  getTodayIstIso,
+  humanOutcome,
+  humanPaymentEntry,
+  paiseToRupeeInput,
+} from '@/lib/ui-format';
 
 interface MemberDetail {
   id: string;
@@ -61,14 +86,6 @@ interface PlanOption {
   price_paise: string;
 }
 
-const STATUS_BADGE: Record<string, string> = {
-  active: 'bg-emerald-100 text-emerald-800',
-  expiring: 'bg-amber-100 text-amber-800',
-  scheduled: 'bg-blue-100 text-blue-800',
-  expired: 'bg-red-100 text-red-800',
-  completed: 'bg-slate-100 text-slate-600',
-};
-
 export default function MemberDetailPage() {
   const params = useParams<{ memberId: string }>();
   const router = useRouter();
@@ -79,35 +96,46 @@ export default function MemberDetailPage() {
   const [payments, setPayments] = useState<PaymentRow[]>([]);
   const [followUps, setFollowUps] = useState<FollowUpRow[]>([]);
   const [plans, setPlans] = useState<PlanOption[]>([]);
-
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
 
-  // Edit member form
+  // Feedback
+  const [collectTarget, setCollectTarget] = useState<CollectTarget | null>(null);
+  const [okState, setOkState] = useState<{ big: string; small?: string } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Edit sheet
+  const editRef = useRef<HTMLDialogElement>(null);
   const [editName, setEditName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editNotes, setEditNotes] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
 
-  // Record payment form
-  const [payAmount, setPayAmount] = useState('');
-  const [payMethod, setPayMethod] = useState('cash');
-
-  // Renewal form
+  // Renewal state
   const [renewPlanId, setRenewPlanId] = useState('');
   const [renewPaid, setRenewPaid] = useState('');
-  const [renewStartDate, setRenewStartDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [deferredApproved, setDeferredApproved] = useState(false);
+  const [renewStartDate, setRenewStartDate] = useState(() => getTodayIstIso());
+  const [deferredOn, setDeferredOn] = useState(false);
   const [deferredNote, setDeferredNote] = useState('');
+  const [renewBusy, setRenewBusy] = useState(false);
+  const [renewError, setRenewError] = useState<string | null>(null);
 
-  // Reversal form
-  const [reversingId, setReversingId] = useState<string | null>(null);
-  const [reversalReason, setReversalReason] = useState('');
-  const [busyAction, setBusyAction] = useState(false);
+  // Reverse sheet
+  const reverseRef = useRef<HTMLDialogElement>(null);
+  const [reverseRow, setReverseRow] = useState<PaymentRow | null>(null);
+  const [reverseReason, setReverseReason] = useState('Entered by mistake');
+  const [reverseBusy, setReverseBusy] = useState(false);
+  const [reverseError, setReverseError] = useState<string | null>(null);
+
   const opKeysRef = useRef<Record<string, string>>({});
 
   function getStableKey(scope: string, prefix: string): string {
     return opKeysRef.current[scope] ?? (opKeysRef.current[scope] = `${prefix}-${crypto.randomUUID()}`);
+  }
+
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2600);
   }
 
   async function loadAll() {
@@ -122,16 +150,16 @@ export default function MemberDetailPage() {
         return;
       }
       if (mRes.status === 404) {
-        setError('Member not found.');
-        setLoading(false);
+        setNotFound(true);
         return;
       }
       const mData = await mRes.json();
       const pData = await pRes.json();
       if (!mRes.ok) {
-        setError(mData.error ?? 'Failed to load member');
+        showToast(mData.error ?? 'Could not load member');
         return;
       }
+      setNotFound(false);
       setMember(mData.member);
       setEditName(mData.member.full_name ?? '');
       setEditPhone(mData.member.phone_e164 ?? '');
@@ -139,13 +167,15 @@ export default function MemberDetailPage() {
       setMemberships(mData.memberships ?? []);
       setPayments(mData.payments ?? []);
       setFollowUps(mData.followUps ?? []);
-      const planList = pData.plans ?? [];
+
+      const planList: PlanOption[] = pData.plans ?? [];
       setPlans(planList);
       if (!renewPlanId && planList[0]) {
         setRenewPlanId(planList[0].id);
+        setRenewPaid(paiseToRupeeInput(planList[0].price_paise));
       }
     } catch {
-      setError('Network error loading member profile.');
+      showToast('Network error loading member');
     } finally {
       setLoading(false);
     }
@@ -162,8 +192,14 @@ export default function MemberDetailPage() {
     memberships.find((m) => !m.has_successor && m.effective_status !== 'scheduled') ??
     memberships[0] ??
     null;
+
+  const selectedPlan = plans.find((p) => p.id === renewPlanId) ?? plans[0] ?? null;
+  const todayIst = getTodayIstIso();
+
   const reversedPaymentIds = new Set(
-    payments.filter((p) => p.entry_type === 'reversal' && p.reverses_payment_id).map((p) => p.reverses_payment_id!)
+    payments
+      .filter((p) => p.entry_type === 'reversal' && p.reverses_payment_id)
+      .map((p) => p.reverses_payment_id!)
   );
 
   const outstandingPaise =
@@ -171,476 +207,629 @@ export default function MemberDetailPage() {
       ? BigInt(currentMembership.amount_due_paise) - BigInt(currentMembership.amount_paid_paise)
       : 0n;
 
-  async function onUpdateMember(e: FormEvent) {
+  const isExpired = currentMembership?.effective_status === 'expired';
+  const renewEffectiveStart = currentMembership
+    ? isExpired
+      ? renewStartDate
+      : addDaysIso(currentMembership.end_date, 1)
+    : todayIst;
+  const renewEffectiveEnd = selectedPlan
+    ? addDaysIso(renewEffectiveStart, selectedPlan.duration_days - 1)
+    : renewEffectiveStart;
+
+  const planPricePaise = selectedPlan ? BigInt(selectedPlan.price_paise) : 0n;
+  const typedRenewRupees = Number(renewPaid || '0');
+  const typedRenewPaise =
+    Number.isFinite(typedRenewRupees) && typedRenewRupees >= 0
+      ? BigInt(Math.round(typedRenewRupees * 100))
+      : 0n;
+  const isShort = selectedPlan ? typedRenewPaise < planPricePaise : false;
+  const isOver = selectedPlan ? typedRenewPaise > planPricePaise : false;
+  const balanceLaterPaise = isShort ? planPricePaise - typedRenewPaise : 0n;
+  const renewDisabled =
+    renewBusy ||
+    !selectedPlan ||
+    isOver ||
+    (isShort && (!deferredOn || !deferredNote.trim()));
+
+  function onSelectRenewPlan(p: PlanOption) {
+    setRenewPlanId(p.id);
+    setRenewPaid(paiseToRupeeInput(p.price_paise));
+    setDeferredOn(false);
+    setDeferredNote('');
+    setRenewError(null);
+  }
+
+  async function onSaveEdit(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setStatus(null);
+    setEditError(null);
     const res = await fetch(`/api/v1/members/${memberId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        fullName: editName,
-        phone: editPhone,
+        fullName: editName.trim(),
+        phone: editPhone.trim(),
         notes: editNotes.trim() || null,
       }),
     });
     const data = await res.json();
     if (!res.ok) {
-      setError(data.error ?? 'Failed to update member');
+      setEditError(data.error ?? 'Could not save changes');
       return;
     }
-    setStatus('Member profile updated.');
+    editRef.current?.close();
+    showToast('Saved');
     await loadAll();
   }
 
-  async function onRecordPayment(e: FormEvent) {
-    e.preventDefault();
-    if (!currentMembership?.fee_id || busyAction) return;
-    setError(null);
-    setStatus(null);
-    setBusyAction(true);
-    const keyScope = `pay:${currentMembership.fee_id}:${payAmount.trim()}`;
-    try {
-      const res = await fetch(`/api/v1/fees/${currentMembership.fee_id}/payments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          amountRupees: payAmount,
-          paymentDate: new Date().toISOString().slice(0, 10),
-          paymentMethodNote: payMethod,
-          idempotencyKey: getStableKey(keyScope, 'ui-pay'),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error ?? 'Payment failed');
-        return;
-      }
-      delete opKeysRef.current[keyScope];
-      setPayAmount('');
-      setStatus(`Payment recorded. Fee status: ${data.feeStatus}.`);
-      await loadAll();
-    } finally {
-      setBusyAction(false);
+  async function onToggleArchive() {
+    if (!member) return;
+    const res = await fetch(`/api/v1/members/${memberId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isArchived: !member.is_archived }),
+    });
+    if (!res.ok) {
+      showToast('Could not update member');
+      return;
     }
+    editRef.current?.close();
+    showToast(member.is_archived ? 'Member restored' : 'Member removed from list');
+    await loadAll();
   }
 
-  async function onRenew(e: FormEvent) {
+  async function onRenewSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!currentMembership || busyAction) return;
-    if (!window.confirm('Confirm membership renewal for this member?')) return;
-    setError(null);
-    setStatus(null);
-    setBusyAction(true);
-    const keyScope = `renew:${currentMembership.id}:${renewPlanId}:${renewPaid.trim()}:${currentMembership.effective_status === 'expired' ? renewStartDate : ''}:${deferredApproved}:${deferredNote.trim()}`;
+    if (!currentMembership || !selectedPlan || renewDisabled) return;
+    setRenewBusy(true);
+    setRenewError(null);
+    const paidTrim = renewPaid.trim();
+    const keyScope = `renew:${currentMembership.id}:${selectedPlan.id}:${paidTrim}:${isExpired ? renewStartDate : ''}:${deferredOn}:${deferredNote.trim()}`;
     try {
       const res = await fetch(`/api/v1/memberships/${currentMembership.id}/renew`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          planId: renewPlanId,
+          planId: selectedPlan.id,
           renewalIdempotencyKey: getStableKey(keyScope, 'ui-renew'),
-          approvedStartDate: currentMembership.effective_status === 'expired' ? renewStartDate : undefined,
-          paymentRupees: renewPaid.trim() || undefined,
-          deferredFeeApproved: deferredApproved,
-          deferredFeeNote: deferredApproved ? deferredNote.trim() : undefined,
+          approvedStartDate: isExpired ? renewStartDate : undefined,
+          paymentRupees: paidTrim || undefined,
+          deferredFeeApproved: isShort ? deferredOn : false,
+          deferredFeeNote: isShort && deferredOn ? deferredNote.trim() : undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error ?? 'Renewal failed');
+        setRenewError(data.error ?? 'Renewal failed');
         return;
       }
       delete opKeysRef.current[keyScope];
-      setRenewPaid('');
-      setDeferredApproved(false);
+      setDeferredOn(false);
       setDeferredNote('');
-      setStatus(
-        `Renewed (${data.renewalType}): ${data.startDate} → ${data.endDate} (status: ${data.status}). Cancelled ${data.cancelledFollowUps ?? 0} obsolete reminder(s).`
-      );
+      setOkState({ big: 'Renewed', small: member?.full_name });
       await loadAll();
+    } catch {
+      setRenewError('Network error');
     } finally {
-      setBusyAction(false);
+      setRenewBusy(false);
     }
   }
 
-  async function onConfirmReversal(paymentId: string) {
-    if (busyAction) return;
-    if (!reversalReason.trim()) {
-      setError('Please enter a reason for reversing this payment.');
+  async function onConfirmUndo(e: FormEvent) {
+    e.preventDefault();
+    if (!reverseRow || reverseBusy) return;
+    const reason = reverseReason.trim();
+    if (!reason) {
+      setReverseError('Write a short reason');
       return;
     }
-    if (!window.confirm('Reverse this payment permanently in the audit ledger?')) return;
-    setError(null);
-    setStatus(null);
-    setBusyAction(true);
-    const keyScope = `rev:${paymentId}:${reversalReason.trim()}`;
+    setReverseBusy(true);
+    setReverseError(null);
+    const keyScope = `rev:${reverseRow.id}:${reason}`;
     try {
-      const res = await fetch(`/api/v1/payments/${paymentId}/reverse`, {
+      const res = await fetch(`/api/v1/payments/${reverseRow.id}/reverse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          reason: reversalReason.trim(),
+          reason,
           idempotencyKey: getStableKey(keyScope, 'ui-rev'),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error ?? 'Reversal failed');
+        setReverseError(data.error ?? 'Could not undo payment');
         return;
       }
       delete opKeysRef.current[keyScope];
-      setReversingId(null);
-      setReversalReason('');
-      setStatus('Payment reversed with audited reversal entry.');
+      const amtLabel = formatInr(reverseRow.amount_paise);
+      reverseRef.current?.close();
+      setReverseRow(null);
+      showToast(`${amtLabel} undone`);
       await loadAll();
+    } catch {
+      setReverseError('Network error');
     } finally {
-      setBusyAction(false);
+      setReverseBusy(false);
     }
   }
 
+  const dialDaysLeft = currentMembership
+    ? Math.max(0, daysDiffIso(todayIst, currentMembership.end_date) + 1)
+    : 0;
+  const dialStatus: 'active' | 'ending' | 'expired' | 'scheduled' =
+    currentMembership?.effective_status === 'expired'
+      ? 'expired'
+      : currentMembership?.effective_status === 'expiring'
+        ? 'ending'
+        : currentMembership?.effective_status === 'scheduled'
+          ? 'scheduled'
+          : 'active';
+
   return (
-    <div>
-      <AppNav />
-      <div className="space-y-4">
-        <Link href="/members" className="inline-block text-xs font-medium text-slate-600 hover:underline">
-          ← Back to Members
-        </Link>
+    <AppShell pageId="p-member-detail">
+      <Link className="back" href="/members">
+        <IcoChevLeft />
+        Members
+      </Link>
 
-        {error && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-        {status && <p role="status" className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700">{status}</p>}
+      {loading ? (
+        <p className="sub">Loading...</p>
+      ) : notFound || !member ? (
+        <div className="card" style={{ padding: 24 }}>
+          <p className="red">Member not found.</p>
+        </div>
+      ) : (
+        <div>
+          <div className="id">
+            <div>
+              <h1>{member.full_name}</h1>
+              <span className="sub" data-phone>
+                {formatPhoneNice(member.phone_e164)}
+              </span>
+            </div>
+            <div className="actions">
+              <a
+                className="btn round"
+                href={`tel:${member.phone_e164}`}
+                aria-label="Call"
+              >
+                <IcoPhone />
+              </a>
+              <button
+                type="button"
+                className="btn round"
+                aria-label="Edit"
+                onClick={() => {
+                  setEditError(null);
+                  editRef.current?.showModal();
+                }}
+              >
+                <IcoEdit />
+              </button>
+            </div>
+          </div>
 
-        {loading ? (
-          <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-            Loading member profile...
-          </p>
-        ) : member ? (
-          <>
-            {/* Member Profile & Edit */}
-            <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-              <h1 className="text-xl font-semibold text-slate-900">{member.full_name}</h1>
-              <p className="text-xs text-slate-600">{member.phone_e164}</p>
-              <form onSubmit={onUpdateMember} className="mt-4 grid gap-3 sm:grid-cols-2">
-                <input
-                  required
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  placeholder="Full name"
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-                <input
-                  required
-                  value={editPhone}
-                  onChange={(e) => setEditPhone(e.target.value)}
-                  placeholder="Phone"
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-                <textarea
-                  rows={2}
-                  value={editNotes}
-                  onChange={(e) => setEditNotes(e.target.value)}
-                  placeholder="Notes (optional)"
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm sm:col-span-2"
-                />
-                <button
-                  type="submit"
-                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 sm:col-span-2"
-                >
-                  Update Member Profile
-                </button>
-              </form>
-            </section>
+          {member.notes && (
+            <p className="card" style={{ marginBottom: 20, padding: 16 }}>
+              {member.notes}
+            </p>
+          )}
 
-            {/* Current Membership & Fee Balance */}
-            {currentMembership && (
-              <section className="space-y-3 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-                <div className="flex items-start justify-between">
-                  <div>
-                    <h2 className="text-base font-semibold">Current Membership</h2>
-                    <p className="text-sm text-slate-700">
-                      {currentMembership.plan_name_snapshot} ({currentMembership.duration_days_snapshot} days)
-                    </p>
-                    <p className="text-xs text-slate-600">
-                      {currentMembership.start_date} → {currentMembership.end_date} (inclusive)
-                    </p>
-                  </div>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${
-                      STATUS_BADGE[currentMembership.effective_status] ?? 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {currentMembership.effective_status}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-3 text-xs">
-                  <div>
-                    <p className="text-slate-500">Fee Due</p>
-                    <p className="font-semibold">{formatInr(currentMembership.amount_due_paise ?? '0')}</p>
-                  </div>
-                  <div>
-                    <p className="text-slate-500">Fee Paid</p>
-                    <p className="font-semibold text-emerald-700">
-                      {formatInr(currentMembership.amount_paid_paise ?? '0')}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-slate-500">Outstanding</p>
-                    <p className="font-semibold text-red-700">{formatInr(outstandingPaise)}</p>
-                  </div>
-                </div>
-
-                {currentMembership.deferred_fee_approved && (
-                  <p className="rounded-lg bg-amber-50 p-2 text-xs text-amber-800">
-                    Deferred-fee exception approved: {currentMembership.deferred_fee_note}
-                  </p>
-                )}
-
-                {outstandingPaise > 0n && (
-                  <form onSubmit={onRecordPayment} className="flex flex-wrap gap-2">
-                    <input
-                      required
-                      placeholder="Amount INR"
-                      value={payAmount}
-                      onChange={(e) => setPayAmount(e.target.value)}
-                      className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                    />
-                    <select
-                      value={payMethod}
-                      onChange={(e) => setPayMethod(e.target.value)}
-                      className="rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
-                    >
-                      <option value="cash">Cash</option>
-                      <option value="upi_external">UPI (manual)</option>
-                      <option value="bank_transfer">Bank transfer</option>
-                    </select>
-                    <button
-                      type="submit"
-                      className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800"
-                    >
-                      Record Payment
-                    </button>
-                  </form>
-                )}
-              </section>
-            )}
-
-            {/* Upcoming Scheduled Membership (early renewal preserved cleanly alongside current) */}
-            {scheduledMembership && scheduledMembership.id !== currentMembership?.id && (
-              <section className="space-y-2 rounded-2xl bg-blue-50/60 p-5 shadow-sm ring-1 ring-blue-200">
-                <div className="flex items-start justify-between">
-                  <div>
-                    <h2 className="text-base font-semibold text-blue-950">Upcoming Scheduled Membership</h2>
-                    <p className="text-sm text-blue-900">
-                      {scheduledMembership.plan_name_snapshot} ({scheduledMembership.duration_days_snapshot} days)
-                    </p>
-                    <p className="text-xs text-blue-800">
-                      Starts {scheduledMembership.start_date} → Ends {scheduledMembership.end_date} (inclusive)
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-medium text-blue-800">
-                    Scheduled
-                  </span>
-                </div>
-                <p className="text-xs text-blue-900">
-                  Fee Paid: {formatInr(scheduledMembership.amount_paid_paise ?? '0')} /{' '}
-                  {formatInr(scheduledMembership.amount_due_paise ?? '0')} ({scheduledMembership.fee_status})
-                </p>
-              </section>
-            )}
-
-            {/* Renew Membership (Early -> Scheduled or Expired) */}
-            {currentMembership && !scheduledMembership && (
-              <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-                <h2 className="text-base font-semibold">
-                  {currentMembership.effective_status === 'expired'
-                    ? 'Renew Expired Membership'
-                    : 'Early Renewal (Creates Scheduled Future Period)'}
-                </h2>
-                <p className="mt-1 text-xs text-slate-600">
-                  {currentMembership.effective_status === 'expired'
-                    ? 'Select an approved start date after the previous end date.'
-                    : `Existing membership stays valid through ${currentMembership.end_date}. Next period starts the following day.`}
-                </p>
-                <form onSubmit={onRenew} className="mt-3 space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <select
-                      required
-                      value={renewPlanId}
-                      onChange={(e) => setRenewPlanId(e.target.value)}
-                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    >
-                      {plans.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.duration_days}d · {formatInr(p.price_paise)})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      placeholder="Payment received INR (blank = ₹0)"
-                      value={renewPaid}
-                      onChange={(e) => setRenewPaid(e.target.value)}
-                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    />
-                    {currentMembership.effective_status === 'expired' && (
-                      <div className="sm:col-span-2">
-                        <label className="mb-1 block text-xs text-slate-600">Approved start date</label>
-                        <input
-                          type="date"
-                          required
-                          value={renewStartDate}
-                          onChange={(e) => setRenewStartDate(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
+          <div className="two">
+            <div>
+              <h2>Plan</h2>
+              {currentMembership ? (
+                <section className="term">
+                  <DaysDial
+                    daysLeft={dialDaysLeft}
+                    totalDays={currentMembership.duration_days_snapshot}
+                    status={dialStatus}
+                    wordLabel={
+                      dialStatus === 'expired'
+                        ? 'Ended'
+                        : dialStatus === 'scheduled'
+                          ? formatShortDate(currentMembership.start_date)
+                          : undefined
+                    }
+                    subLabel={
+                      dialStatus === 'expired'
+                        ? `on ${formatShortDate(currentMembership.end_date)}`
+                        : dialStatus === 'scheduled'
+                          ? 'starts'
+                          : dialDaysLeft === 1
+                            ? 'day left'
+                            : 'days left'
+                    }
+                  />
+                  <div className="rows">
+                    <div className="row">
+                      <span className="grow">{currentMembership.plan_name_snapshot}</span>
+                      <span className="sub">
+                        {formatShortDate(currentMembership.start_date)} – {formatShortDate(currentMembership.end_date)}
+                      </span>
+                    </div>
+                    <div className="row">
+                      <span className="grow">
+                        Fee {formatInr(currentMembership.amount_due_paise ?? '0')}
+                      </span>
+                      {outstandingPaise > 0n ? (
+                        <span className="red">{formatInr(outstandingPaise)} pending</span>
+                      ) : (
+                        <span className="ok">Paid</span>
+                      )}
+                    </div>
+                    {outstandingPaise > 0n && currentMembership.fee_id && (
+                      <div style={{ paddingTop: 4 }}>
+                        <button
+                          type="button"
+                          className="btn pay"
+                          onClick={() =>
+                            setCollectTarget({
+                              feeId: currentMembership.fee_id!,
+                              memberName: member.full_name,
+                              pendingPaise: outstandingPaise,
+                            })
+                          }
+                        >
+                          Collect <span className="da">{formatInr(outstandingPaise)}</span>
+                        </button>
+                      </div>
+                    )}
+                    {scheduledMembership && scheduledMembership.id !== currentMembership.id && (
+                      <div className="row">
+                        <span className="grow">Next: {scheduledMembership.plan_name_snapshot}</span>
+                        <span className="sub">
+                          {formatShortDate(scheduledMembership.start_date)} – {formatShortDate(scheduledMembership.end_date)}
+                        </span>
+                      </div>
+                    )}
+                    {currentMembership.deferred_fee_approved && currentMembership.deferred_fee_note && (
+                      <div className="row">
+                        <span className="sub small">Note: {currentMembership.deferred_fee_note}</span>
                       </div>
                     )}
                   </div>
+                </section>
+              ) : (
+                <div className="card" style={{ padding: 20 }}>
+                  <p className="sub">No plan yet.</p>
+                </div>
+              )}
+            </div>
 
-                  <label className="flex items-start gap-2 text-xs text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={deferredApproved}
-                      onChange={(e) => setDeferredApproved(e.target.checked)}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      Approve deferred-fee exception (FR-15 / Q-03) if full fee is not yet paid
-                    </span>
-                  </label>
-
-                  {deferredApproved && (
-                    <input
-                      required
-                      placeholder="Mandatory audit note (e.g., promised balance by 5th)"
-                      value={deferredNote}
-                      onChange={(e) => setDeferredNote(e.target.value)}
-                      className="w-full rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs"
-                    />
-                  )}
-
-                  <button
-                    type="submit"
-                    className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
-                  >
-                    Confirm Renewal
-                  </button>
-                </form>
-              </section>
-            )}
-
-            {/* Membership History */}
-            <section className="space-y-2 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-              <h2 className="text-base font-semibold">Membership History</h2>
-              {memberships.map((m) => (
-                <div key={m.id} className="flex items-center justify-between border-t border-slate-100 pt-2 text-xs">
-                  <div>
-                    <p className="font-medium text-slate-900">
-                      {m.plan_name_snapshot} ({m.renewal_type.replace('_', ' ')})
-                    </p>
-                    <p className="text-slate-600">
-                      {m.start_date} → {m.end_date}
-                    </p>
+            <div>
+              {currentMembership && !scheduledMembership ? (
+                <section className="renew">
+                  <h2>Renew</h2>
+                  <form onSubmit={onRenewSubmit}>
+                    <div className="list">
+                      {plans.map((p) => (
+                        <label key={p.id} className="pick">
+                          <input
+                            type="radio"
+                            name="rp"
+                            checked={renewPlanId === p.id}
+                            onChange={() => onSelectRenewPlan(p)}
+                          />
+                          <span className="row">
+                            <PlanDisc days={p.duration_days} mini />
+                            <span className="grow">{p.name}</span>
+                            <span className="sub">{formatInr(p.price_paise)}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="form">
+                      {isExpired ? (
+                        <div className="field">
+                          <label htmlFor="rstart">Starts</label>
+                          <input
+                            id="rstart"
+                            type="date"
+                            value={renewStartDate}
+                            onChange={(e) => setRenewStartDate(e.target.value)}
+                          />
+                        </div>
+                      ) : null}
+                      <div className="row">
+                        <span className="grow">Dates</span>
+                        <span className="sub">
+                          {formatShortDate(renewEffectiveStart)} – {formatShortDate(renewEffectiveEnd)}
+                        </span>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="rr">Received ₹</label>
+                        <input
+                          id="rr"
+                          inputMode="decimal"
+                          value={renewPaid}
+                          onChange={(e) => {
+                            const val = e.target.value.replace(/[^0-9.]/g, '');
+                            setRenewPaid(val);
+                            setRenewError(null);
+                          }}
+                        />
+                      </div>
+                      {isShort && (
+                        <>
+                          <div className="field">
+                            <label htmlFor="rl">{formatInr(balanceLaterPaise)} later</label>
+                            <input
+                              className="switch"
+                              id="rl"
+                              type="checkbox"
+                              role="switch"
+                              checked={deferredOn}
+                              onChange={(e) => setDeferredOn(e.target.checked)}
+                            />
+                          </div>
+                          {deferredOn && (
+                            <div className="field">
+                              <label htmlFor="rn">Note</label>
+                              <input
+                                id="rn"
+                                placeholder="e.g. Will pay next week"
+                                value={deferredNote}
+                                onChange={(e) => setDeferredNote(e.target.value)}
+                                style={{ textAlign: 'left' }}
+                              />
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    {isOver && (
+                      <p className="errnote">
+                        More than {formatInr(planPricePaise)} plan fee
+                      </p>
+                    )}
+                    {renewError && (
+                      <p className="errnote" role="alert">
+                        {renewError}
+                      </p>
+                    )}
+                    <button className="btn go big" type="submit" disabled={renewDisabled}>
+                      {renewBusy ? 'Renewing...' : 'Renew'}
+                    </button>
+                  </form>
+                </section>
+              ) : scheduledMembership ? (
+                <section>
+                  <h2>Next plan</h2>
+                  <div className="list">
+                    <div className="row">
+                      <PlanDisc days={scheduledMembership.duration_days_snapshot} mini />
+                      <span className="grow">
+                        <b>{scheduledMembership.plan_name_snapshot}</b>
+                        <br />
+                        <span className="small sub">
+                          {formatShortDate(scheduledMembership.start_date)} – {formatShortDate(scheduledMembership.end_date)}
+                        </span>
+                      </span>
+                      <span className="sub">
+                        {formatInr(scheduledMembership.amount_paid_paise ?? '0')}
+                      </span>
+                    </div>
                   </div>
-                  <span
-                    className={`rounded-full px-2 py-0.5 font-medium capitalize ${
-                      STATUS_BADGE[m.effective_status] ?? 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {m.effective_status}
+                </section>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="h2row">
+            <h2>Payments</h2>
+          </div>
+          <div className="list" data-led>
+            {payments.length === 0 ? (
+              <p className="empty">No payments yet</p>
+            ) : (
+              payments.map((p) => {
+                const isReversal = p.entry_type === 'reversal';
+                const canUndo = !isReversal && !reversedPaymentIds.has(p.id);
+                return (
+                  <div key={p.id} className="row">
+                    <span className="grow">
+                      <b className={isReversal ? 'red' : undefined}>
+                        {isReversal ? `−${formatInr(BigInt(p.amount_paise) < 0n ? -BigInt(p.amount_paise) : p.amount_paise)}` : formatInr(p.amount_paise)}
+                      </b>
+                      <br />
+                      <span className="small sub">
+                        {formatShortDate(p.payment_date)}
+                        {p.entry_type !== 'manual_payment' ? `, ${humanPaymentEntry(p.entry_type).toLowerCase()}` : ''}
+                        {p.reversal_reason ? ` · ${p.reversal_reason}` : ''}
+                      </span>
+                    </span>
+                    {canUndo && (
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={() => {
+                          setReverseRow(p);
+                          setReverseReason('Entered by mistake');
+                          setReverseError(null);
+                          reverseRef.current?.showModal();
+                        }}
+                      >
+                        Undo
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <details>
+            <summary>
+              Old plans
+              <IcoChevRight />
+            </summary>
+            <div className="list">
+              {memberships.map((m) => (
+                <div key={m.id} className="row">
+                  <span className="grow">
+                    {m.plan_name_snapshot}
+                    <br />
+                    <span className="small sub">
+                      {formatLongDateYear(m.start_date)} to {formatLongDateYear(m.end_date)}
+                    </span>
                   </span>
                 </div>
               ))}
-            </section>
+            </div>
+          </details>
 
-            {/* Payment History & Audited Reversal */}
-            <section className="space-y-2 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-              <h2 className="text-base font-semibold">Payment Ledger (Append-Only)</h2>
-              {payments.length === 0 ? (
-                <p className="text-xs text-slate-500">No payments recorded yet.</p>
-              ) : (
-                payments.map((p) => {
-                  const canReverse = p.entry_type !== 'reversal' && !reversedPaymentIds.has(p.id);
-                  return (
-                    <div key={p.id} className="space-y-2 border-t border-slate-100 pt-2 text-xs">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <p className="font-medium text-slate-900">
-                            {p.entry_type.replace('_', ' ')} · {p.payment_date}
-                          </p>
-                          {p.payment_method_note && (
-                            <p className="text-slate-500">Note: {p.payment_method_note}</p>
-                          )}
-                          {p.reversal_reason && (
-                            <p className="text-red-700">Reason: {p.reversal_reason}</p>
-                          )}
-                        </div>
-                        <div className="text-right">
-                          <p
-                            className={`font-semibold ${
-                              p.entry_type === 'reversal' ? 'text-red-700' : 'text-emerald-700'
-                            }`}
-                          >
-                            {formatInr(p.amount_paise)}
-                          </p>
-                          {canReverse && (
-                            <button
-                              type="button"
-                              onClick={() => setReversingId(reversingId === p.id ? null : p.id)}
-                              className="mt-1 text-[11px] font-medium text-red-700 hover:underline"
-                            >
-                              Reverse
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {reversingId === p.id && (
-                        <div className="flex gap-2">
-                          <input
-                            placeholder="Reason for audited reversal"
-                            value={reversalReason}
-                            onChange={(e) => setReversalReason(e.target.value)}
-                            className="flex-1 rounded-lg border border-red-300 px-2.5 py-1.5 text-xs"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => onConfirmReversal(p.id)}
-                            className="rounded-lg bg-red-700 px-3 py-1.5 text-xs font-medium text-white"
-                          >
-                            Confirm Reversal
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </section>
-
-            {/* Follow-up History */}
-            <section className="space-y-2 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-              <h2 className="text-base font-semibold">Follow-up History</h2>
-              {followUps.length === 0 ? (
-                <p className="text-xs text-slate-500">No follow-up tasks for this member yet.</p>
-              ) : (
-                followUps.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between border-t border-slate-100 pt-2 text-xs">
-                    <div>
-                      <p className="font-medium text-slate-900">
-                        {f.milestone} · {f.channel.replace('_', ' ')} ({f.scheduled_for_date})
-                      </p>
-                      {f.outcome && <p className="text-slate-600">Outcome: {f.outcome}</p>}
-                      {f.cancelled_reason && <p className="text-slate-500">Cancelled: {f.cancelled_reason}</p>}
-                    </div>
-                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-slate-700">
-                      {f.status.replace('_', ' ')}
+          {followUps.length > 0 && (
+            <details>
+              <summary>
+                Reminders
+                <IcoChevRight />
+              </summary>
+              <div className="list">
+                {followUps.map((f) => (
+                  <div key={f.id} className="row">
+                    <span className="grow">
+                      {formatShortDate(f.scheduled_for_date)}
+                      <br />
+                      <span className="small sub">
+                        {f.outcome
+                          ? humanOutcome(f.outcome)
+                          : f.cancelled_reason
+                            ? 'Renewed'
+                            : f.status === 'whatsapp_opened'
+                              ? 'WhatsApp opened'
+                              : 'Waiting'}
+                      </span>
                     </span>
                   </div>
-                ))
-              )}
-            </section>
-          </>
-        ) : null}
-      </div>
-    </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
+      {/* Edit member sheet */}
+      <dialog
+        ref={editRef}
+        id="edit"
+        aria-labelledby="edit-t"
+        onClick={(e) => {
+          if (e.target === editRef.current) editRef.current.close();
+        }}
+      >
+        <form onSubmit={onSaveEdit}>
+          <div className="shead">
+            <div>
+              <h2 id="edit-t">Edit member</h2>
+            </div>
+            <button type="button" onClick={() => editRef.current?.close()} aria-label="Close">
+              <IcoClose />
+            </button>
+          </div>
+          <div className="form">
+            <div className="field">
+              <label htmlFor="e1">Name</label>
+              <input
+                id="e1"
+                required
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="e2">Phone</label>
+              <input
+                id="e2"
+                type="tel"
+                required
+                value={editPhone}
+                onChange={(e) => setEditPhone(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="e3">Notes</label>
+              <textarea
+                id="e3"
+                rows={3}
+                placeholder="Notes"
+                value={editNotes}
+                onChange={(e) => setEditNotes(e.target.value)}
+              />
+            </div>
+          </div>
+          {editError && <p className="errnote">{editError}</p>}
+          <button className="btn go big" type="submit">
+            Save changes
+          </button>
+          {member && (
+            <button
+              type="button"
+              className="btn big"
+              style={{ marginTop: 10, color: 'var(--red)' }}
+              onClick={onToggleArchive}
+            >
+              {member.is_archived ? 'Restore member' : 'Remove from active list'}
+            </button>
+          )}
+        </form>
+      </dialog>
+
+      {/* Undo payment sheet (creates audited reversal entry; never deletes original) */}
+      <dialog
+        ref={reverseRef}
+        id="reverse"
+        aria-labelledby="reverse-t"
+        onClick={(e) => {
+          if (e.target === reverseRef.current) reverseRef.current.close();
+        }}
+      >
+        <form onSubmit={onConfirmUndo}>
+          <div className="shead">
+            <div>
+              <h2 id="reverse-t">
+                Undo {reverseRow ? formatInr(reverseRow.amount_paise) : ''}?
+              </h2>
+              <p className="sub">Adds an undone entry. Original stays saved.</p>
+            </div>
+            <button type="button" onClick={() => reverseRef.current?.close()} aria-label="Close">
+              <IcoClose />
+            </button>
+          </div>
+          <div className="form">
+            <div className="field">
+              <label htmlFor="rev-r">Reason</label>
+              <input
+                id="rev-r"
+                required
+                value={reverseReason}
+                onChange={(e) => setReverseReason(e.target.value)}
+              />
+            </div>
+          </div>
+          {reverseError && <p className="errnote">{reverseError}</p>}
+          <button
+            className="btn big"
+            type="submit"
+            disabled={reverseBusy}
+            style={{ background: 'var(--red)', color: '#fff' }}
+          >
+            {reverseBusy ? 'Undoing...' : 'Undo'}
+          </button>
+        </form>
+      </dialog>
+
+      <CollectSheet
+        target={collectTarget}
+        onClose={() => setCollectTarget(null)}
+        onCollected={async (amt, name) => {
+          setOkState({ big: amt, small: `Received from ${name}` });
+          await loadAll();
+        }}
+      />
+
+      <OkSheet state={okState} onClose={() => setOkState(null)} />
+      <ToastBanner message={toast} />
+    </AppShell>
   );
 }

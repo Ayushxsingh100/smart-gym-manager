@@ -1,104 +1,142 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { AppNav } from '@/components/AppNav';
+import { Suspense, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { AppShell } from '@/components/AppShell';
+import { IcoClose, IcoMoreDots, IcoPlus, IcoSearch } from '@/components/GymNitiIcons';
+import { MemberPlate } from '@/components/GymNitiPlates';
+import {
+  AddMemberSheet,
+  CollectSheet,
+  OkSheet,
+  ToastBanner,
+  type CollectTarget,
+  type SimplePlanOption,
+} from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
+import {
+  formatShortDate,
+  getMemberPlateVisual,
+  sortMembersGymNiti,
+} from '@/lib/ui-format';
 
 interface MemberRow {
   id: string;
   full_name: string;
   phone_e164: string;
   plan_name: string | null;
+  duration_days: number | null;
   start_date: string | null;
   end_date: string | null;
   effective_status: string | null;
-  fee_status: string | null;
+  has_successor: boolean;
+  fee_id: string | null;
   amount_due_paise: string | null;
   amount_paid_paise: string | null;
+  fee_status: string | null;
 }
 
-interface PlanOption {
-  id: string;
-  name: string;
-  duration_days: number;
-  price_paise: string;
+interface CsvPreviewRow {
+  rowNumber: number;
+  fullName: string;
+  phoneRaw: string;
+  planName: string;
+  startDate: string;
+  status: 'valid' | 'error';
+  errors: string[];
 }
 
-export default function MembersPage() {
+interface CsvPreview {
+  totalRows: number;
+  validRows: number;
+  errorRows: number;
+  totalOpeningBalancePaise: string;
+  rows: CsvPreviewRow[];
+}
+
+function MembersContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialFilter = searchParams.get('f');
   const [members, setMembers] = useState<MemberRow[]>([]);
-  const [plans, setPlans] = useState<PlanOption[]>([]);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [fullName, setFullName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [planId, setPlanId] = useState('');
-  const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [initialPaid, setInitialPaid] = useState('');
-  const [csvText, setCsvText] = useState('');
-  const [previewInfo, setPreviewInfo] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [plans, setPlans] = useState<SimplePlanOption[]>([]);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'ending' | 'expired'>(
+    initialFilter === 'active' || initialFilter === 'ending' || initialFilter === 'expired'
+      ? initialFilter
+      : 'all'
+  );
+  const [popOpen, setPopOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [collectTarget, setCollectTarget] = useState<CollectTarget | null>(null);
+  const [okState, setOkState] = useState<{ big: string; small?: string } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
-  async function loadAll(q = search, st = statusFilter) {
-    const qs = new URLSearchParams();
-    if (q) qs.set('search', q);
-    if (st && st !== 'all') qs.set('status', st);
-    const [mRes, pRes] = await Promise.all([
-      fetch(`/api/v1/members?${qs.toString()}`),
-      fetch('/api/v1/plans'),
-    ]);
-    if (mRes.status === 401 || pRes.status === 401) {
-      router.push('/login');
-      return;
-    }
-    const mJson = await mRes.json();
-    const pJson = await pRes.json();
-    if (mRes.ok) setMembers(mJson.members ?? []);
-    if (pRes.ok) {
-      const list = pJson.plans ?? [];
-      setPlans(list);
-      if (!planId && list[0]) setPlanId(list[0].id);
+  // CSV Import sheet
+  const importRef = useRef<HTMLDialogElement>(null);
+  const [csvText, setCsvText] = useState('');
+  const [csvPreview, setCsvPreview] = useState<CsvPreview | null>(null);
+  const [csvError, setCsvError] = useState<string | null>(null);
+  const [csvBusy, setCsvBusy] = useState(false);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2600);
+  }
+
+  async function loadAll() {
+    try {
+      const [mRes, pRes] = await Promise.all([
+        fetch('/api/v1/members'),
+        fetch('/api/v1/plans'),
+      ]);
+      if (mRes.status === 401 || pRes.status === 401) {
+        router.push('/login');
+        return;
+      }
+      const mJson = await mRes.json();
+      const pJson = await pRes.json();
+      if (mRes.ok) setMembers(mJson.members ?? []);
+      if (pRes.ok) setPlans(pJson.plans ?? []);
+    } catch {
+      showToast('Could not load members');
     }
   }
 
   useEffect(() => {
-    loadAll().catch(() => setError('Network error'));
+    loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function onAddMember(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setStatus(null);
-    const res = await fetch('/api/v1/members', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fullName,
-        phone,
-        planId,
-        startDate,
-        initialPaymentRupees: initialPaid.trim() || undefined,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Failed to add member');
+  const ordered = sortMembersGymNiti(members);
+  const counts = {
+    all: ordered.length,
+    active: ordered.filter((m) => m.effective_status === 'active').length,
+    ending: ordered.filter((m) => m.effective_status === 'expiring').length,
+    expired: ordered.filter((m) => m.effective_status === 'expired').length,
+  };
+
+  const q = query.trim().toLowerCase();
+  const filtered = ordered.filter((m) => {
+    const matchText =
+      !q ||
+      m.full_name.toLowerCase().includes(q) ||
+      m.phone_e164.toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (statusFilter === 'active') return m.effective_status === 'active';
+    if (statusFilter === 'ending') return m.effective_status === 'expiring';
+    if (statusFilter === 'expired') return m.effective_status === 'expired';
+    return true;
+  });
+
+  async function onCheckCsv() {
+    setCsvError(null);
+    setCsvPreview(null);
+    if (!csvText.trim()) {
+      setCsvError('Type at least one member row.');
       return;
     }
-    setFullName('');
-    setPhone('');
-    setInitialPaid('');
-    setStatus(`Member added. Valid through ${data.endDate} (inclusive).`);
-    await loadAll();
-  }
-
-  async function onPreviewCsv() {
-    setError(null);
-    setPreviewInfo(null);
     const res = await fetch('/api/v1/members/import/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -106,212 +144,337 @@ export default function MembersPage() {
     });
     const data = await res.json();
     if (!res.ok) {
-      setError(data.error ?? 'Preview failed');
+      setCsvError(data.error ?? 'Could not check list');
       return;
     }
-    const p = data.preview;
-    setPreviewInfo(
-      `Total: ${p.totalRows}, Valid: ${p.validRows}, Errors: ${p.errorRows}, Opening balances (excl. from collections): ${formatInr(p.totalOpeningBalancePaise)}`
-    );
+    setCsvPreview(data.preview);
   }
 
-  async function onCommitCsv() {
-    setError(null);
-    setStatus(null);
-    const res = await fetch('/api/v1/members/import/commit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ csvText, ownerConfirmed: true }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? 'Import failed');
-      return;
+  async function onCommitCsv(e: FormEvent) {
+    e.preventDefault();
+    if (!csvPreview || csvPreview.errorRows > 0 || csvPreview.validRows === 0 || csvBusy) return;
+    setCsvBusy(true);
+    setCsvError(null);
+    try {
+      const res = await fetch('/api/v1/members/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ csvText, ownerConfirmed: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCsvError(data.error ?? 'Import failed');
+        return;
+      }
+      importRef.current?.close();
+      setCsvText('');
+      setCsvPreview(null);
+      setOkState({
+        big: String(data.importedCount),
+        small: data.importedCount === 1 ? 'member added' : 'members added',
+      });
+      await loadAll();
+    } finally {
+      setCsvBusy(false);
     }
-    setStatus(`Imported ${data.importedCount} members successfully.`);
-    setCsvText('');
-    setPreviewInfo(null);
-    await loadAll();
   }
 
   return (
-    <div>
-      <AppNav />
-      <div className="space-y-4">
-        <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-          <div className="flex items-center justify-between">
-            <h1 className="text-lg font-semibold">Add Member</h1>
-            <a
-              href="/api/v1/members/export"
-              className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+    <AppShell pageId="p-members">
+      <header className="head">
+        <h1>Members</h1>
+        <div className="pop">
+          <button
+            type="button"
+            className="btn round"
+            aria-label="More options"
+            onClick={() => setPopOpen((v) => !v)}
+          >
+            <IcoMoreDots />
+          </button>
+          <div hidden={!popOpen} style={{ width: 220, padding: 4 }}>
+            <button
+              type="button"
+              className="row"
+              onClick={() => {
+                setPopOpen(false);
+                setCsvError(null);
+                setCsvPreview(null);
+                importRef.current?.showModal();
+              }}
             >
-              Export CSV
+              Add from list
+            </button>
+            <a
+              className="row"
+              href="/api/v1/members/export"
+              onClick={() => setPopOpen(false)}
+            >
+              Download list
             </a>
           </div>
-          <form onSubmit={onAddMember} className="mt-3 grid gap-3 sm:grid-cols-2">
-            <input
-              required
-              placeholder="Full name"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-            <input
-              required
-              placeholder="Phone (+91 or 10-digit)"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-            <select
-              required
-              value={planId}
-              onChange={(e) => setPlanId(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            >
-              {plans.length === 0 && <option value="">Create a plan first</option>}
-              {plans.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.duration_days}d · {formatInr(p.price_paise)})
-                </option>
-              ))}
-            </select>
-            <input
-              required
-              type="date"
-              value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-            <input
-              placeholder="Initial payment INR (optional)"
-              value={initialPaid}
-              onChange={(e) => setInitialPaid(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm sm:col-span-2"
-            />
-            <button
-              type="submit"
-              disabled={plans.length === 0}
-              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 sm:col-span-2"
-            >
-              Register Member
-            </button>
-          </form>
-          {error && <p className="mt-2 text-sm text-red-700">{error}</p>}
-          {status && <p className="mt-2 text-sm text-emerald-700">{status}</p>}
-        </section>
+        </div>
+        <button
+          type="button"
+          className="btn go add"
+          aria-label="Add member"
+          onClick={() => setAddOpen(true)}
+        >
+          <IcoPlus />
+          <span className="t">Add member</span>
+        </button>
+      </header>
 
-        <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200 space-y-2">
-          <h2 className="text-sm font-semibold">CSV Import (Dry-Run Preview First)</h2>
-          <p className="text-xs text-slate-500">
-            Columns: name,phone,plan,start_date,opening_paid (optional)
-          </p>
-          <textarea
-            rows={3}
-            value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
-            placeholder="name,phone,plan,start_date,opening_paid"
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+      <div className="tools">
+        <label className="search">
+          <IcoSearch />
+          <span className="vh">Search</span>
+          <input
+            id="msearch"
+            type="search"
+            placeholder="Search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
           />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={onPreviewCsv}
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700"
-            >
-              Preview CSV
-            </button>
-            <button
-              type="button"
-              onClick={onCommitCsv}
-              disabled={!previewInfo}
-              className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-            >
-              Confirm & Import
-            </button>
-          </div>
-          {previewInfo && <p className="text-xs text-slate-700">{previewInfo}</p>}
-        </section>
-
-        <section className="space-y-2">
-          <div className="flex flex-wrap gap-2">
+        </label>
+        <div className="seg" role="radiogroup" aria-label="Filter members">
+          <label>
             <input
-              placeholder="Search name or phone..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              type="radio"
+              name="mstatus"
+              value="all"
+              checked={statusFilter === 'all'}
+              onChange={() => setStatusFilter('all')}
             />
-            <select
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                loadAll(search, e.target.value);
-              }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-            >
-              <option value="all">All statuses</option>
-              <option value="active">Active</option>
-              <option value="expiring">Expiring</option>
-              <option value="scheduled">Scheduled</option>
-              <option value="expired">Expired</option>
-            </select>
+            <span>
+              All
+              <b className="n" style={{ fontWeight: 500 }}>{counts.all}</b>
+            </span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="mstatus"
+              value="active"
+              checked={statusFilter === 'active'}
+              onChange={() => setStatusFilter('active')}
+            />
+            <span>
+              <i className="dot" style={{ '--c': '#34C759' } as CSSProperties} />
+              Active
+              <b className="n" style={{ fontWeight: 500 }}>{counts.active}</b>
+            </span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="mstatus"
+              value="ending"
+              checked={statusFilter === 'ending'}
+              onChange={() => setStatusFilter('ending')}
+            />
+            <span>
+              <i className="dot" style={{ '--c': '#FF9500' } as CSSProperties} />
+              Ending soon
+              <b className="n" style={{ fontWeight: 500 }}>{counts.ending}</b>
+            </span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="mstatus"
+              value="expired"
+              checked={statusFilter === 'expired'}
+              onChange={() => setStatusFilter('expired')}
+            />
+            <span>
+              <i className="dot" style={{ '--c': '#FF3B30' } as CSSProperties} />
+              Ended
+              <b className="n" style={{ fontWeight: 500 }}>{counts.expired}</b>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div className="grid" id="memberlist">
+        {filtered.length === 0 ? (
+          <p className="empty" style={{ gridColumn: '1/-1', textAlign: 'center' }}>
+            No one found
+          </p>
+        ) : (
+          filtered.map((m) => {
+            const vis = getMemberPlateVisual({
+              effectiveStatus: m.effective_status,
+              startDate: m.start_date,
+              endDate: m.end_date,
+              durationDays: m.duration_days,
+            });
+            const owedPaise =
+              m.amount_due_paise !== null && m.amount_paid_paise !== null
+                ? BigInt(m.amount_due_paise) - BigInt(m.amount_paid_paise)
+                : 0n;
+
+            return (
+              <article key={m.id} className="mcard" data-state={vis.uiState}>
+                <MemberPlate
+                  name={m.full_name}
+                  pct={vis.pct}
+                  ringColor={vis.ringColor}
+                  trackColor={vis.trackColor}
+                  xl
+                />
+                <Link className="name" href={`/members/${m.id}`}>
+                  {m.full_name}
+                </Link>
+                <span className="sub small plan">{m.plan_name ?? 'No plan'}</span>
+                <span className={`col days ${vis.textClass}`}>
+                  {vis.isWord ? (
+                    <b className="word">{vis.labelShort}</b>
+                  ) : (
+                    <>
+                      <b>{vis.daysLeft}</b> {vis.daysLeft === 1 ? 'day left' : 'days left'}
+                    </>
+                  )}
+                </span>
+                <div className="foot">
+                  {owedPaise > 0n && m.fee_id ? (
+                    <>
+                      <span className="fee">
+                        <span className="red">{formatInr(owedPaise)} pending</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn pay"
+                        onClick={() =>
+                          setCollectTarget({
+                            feeId: m.fee_id!,
+                            memberName: m.full_name,
+                            pendingPaise: owedPaise,
+                          })
+                        }
+                      >
+                        Collect <span className="da">{formatInr(owedPaise)}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <span className="fee">
+                      <span className="ok">Paid</span>
+                    </span>
+                  )}
+                </div>
+              </article>
+            );
+          })
+        )}
+      </div>
+
+      {/* Add from list (CSV dry-run preview & commit) */}
+      <dialog
+        ref={importRef}
+        id="import"
+        aria-labelledby="import-t"
+        onClick={(e) => {
+          if (e.target === importRef.current) importRef.current.close();
+        }}
+      >
+        <form onSubmit={onCommitCsv}>
+          <div className="shead">
+            <div>
+              <h2 id="import-t">Add from list</h2>
+            </div>
             <button
               type="button"
-              onClick={() => loadAll(search, statusFilter)}
-              className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium"
+              onClick={() => importRef.current?.close()}
+              aria-label="Close"
             >
-              Search
+              <IcoClose />
             </button>
           </div>
-
-          {members.length === 0 ? (
-            <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-              No matching members.
-            </p>
-          ) : (
-            members.map((m) => (
-              <div key={m.id} className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <Link
-                      href={`/members/${m.id}`}
-                      className="font-medium text-slate-900 hover:underline"
-                    >
-                      {m.full_name}
-                    </Link>
-                    <p className="text-xs text-slate-600">{m.phone_e164}</p>
-                    {m.plan_name && (
-                      <p className="mt-1 text-xs text-slate-600">
-                        {m.plan_name}: {m.start_date} → {m.end_date}
-                      </p>
-                    )}
-                  </div>
-                  <div className="text-right">
-                    <span
-                      className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium capitalize ${
-                        m.effective_status === 'active'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : m.effective_status === 'expiring'
-                            ? 'bg-amber-100 text-amber-800'
-                            : m.effective_status === 'scheduled'
-                              ? 'bg-blue-100 text-blue-800'
-                              : m.effective_status === 'expired'
-                                ? 'bg-red-100 text-red-800'
-                                : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {m.effective_status ?? 'none'}
+          <label className="vh" htmlFor="cs">
+            CSV rows
+          </label>
+          <textarea
+            className="csv"
+            id="cs"
+            placeholder="name,phone,plan,start_date,opening_paid&#10;Rohan Das,9800000005,Monthly,2026-12-23,1500"
+            value={csvText}
+            onChange={(e) => {
+              setCsvText(e.target.value);
+              setCsvPreview(null);
+            }}
+          />
+          <p className="hint" style={{ marginInline: 4 }}>
+            Columns: name, phone, plan, start date, old balance paid
+          </p>
+          {csvError && <p className="errnote">{csvError}</p>}
+          {csvPreview && (
+            <div className="list" style={{ marginTop: 14, maxHeight: 200, overflowY: 'auto' }}>
+              {csvPreview.rows.map((r) => (
+                <div key={r.rowNumber} className="row">
+                  <span className="grow">
+                    <b>{r.fullName || `Row ${r.rowNumber}`}</b>
+                    <br />
+                    <span className={`small ${r.status === 'error' ? 'red' : 'sub'}`}>
+                      {r.status === 'error'
+                        ? r.errors.join(', ')
+                        : `${r.planName} from ${formatShortDate(r.startDate)}`}
                     </span>
-                    {m.fee_status && (
-                      <p className="mt-1 text-xs text-slate-500">Fee: {m.fee_status}</p>
-                    )}
-                  </div>
+                  </span>
                 </div>
-              </div>
-            ))
+              ))}
+            </div>
           )}
-        </section>
-      </div>
-    </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 18 }}>
+            <button type="button" className="btn white" style={{ height: 46 }} onClick={onCheckCsv}>
+              Check
+            </button>
+            <button
+              className="btn go"
+              type="submit"
+              style={{ height: 46 }}
+              disabled={!csvPreview || csvPreview.errorRows > 0 || csvPreview.validRows === 0 || csvBusy}
+            >
+              {csvPreview && csvPreview.validRows > 0 ? `Add ${csvPreview.validRows}` : 'Add'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      <AddMemberSheet
+        open={addOpen}
+        plans={plans}
+        onClose={() => setAddOpen(false)}
+        onAdded={async (memberName) => {
+          setOkState({ big: memberName, small: 'Added' });
+          await loadAll();
+        }}
+      />
+
+      <CollectSheet
+        target={collectTarget}
+        onClose={() => setCollectTarget(null)}
+        onCollected={async (amt, name) => {
+          setOkState({ big: amt, small: `Received from ${name}` });
+          await loadAll();
+        }}
+      />
+
+      <OkSheet state={okState} onClose={() => setOkState(null)} />
+      <ToastBanner message={toast} />
+    </AppShell>
+  );
+}
+
+export default function MembersPage() {
+  return (
+    <Suspense
+      fallback={
+        <AppShell pageId="p-members">
+          <p className="sub">Loading...</p>
+        </AppShell>
+      }
+    >
+      <MembersContent />
+    </Suspense>
   );
 }

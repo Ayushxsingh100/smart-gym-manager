@@ -1,5 +1,5 @@
 /**
- * Exact integer minor-unit (paise) currency helpers for Smart Gym Manager.
+ * Exact integer minor-unit (paise) currency helpers for GymNiti.
  * JSON boundaries ALWAYS serialize BIGINT paise values as decimal strings to avoid
  * IEEE-754 precision loss.
  */

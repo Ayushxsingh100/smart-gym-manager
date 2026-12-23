@@ -29,6 +29,29 @@ async function withProvClient<T>(gymId: string, fn: (c: import('pg').PoolClient)
   }
 }
 
+async function withAppClient<T>(gymId: string, fn: (c: import('pg').PoolClient) => Promise<T>): Promise<T> {
+  const appUrl = process.env.DATABASE_URL_APP;
+  if (!appUrl) {
+    throw new Error('E2E blocked: DATABASE_URL_APP missing in .env.test.');
+  }
+  assertSafeTestDatabaseUrl(appUrl, 'DATABASE_URL_APP');
+  const pool = new Pool({ connectionString: appUrl, max: 1 });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.current_gym_id', $1, true)", [gymId]);
+    const res = await fn(client);
+    await client.query('COMMIT');
+    return res;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
 async function provisionUniqueOwner(label: string) {
   const gymId = generateUuid();
   const userId = generateUuid();
@@ -53,29 +76,6 @@ async function provisionUniqueOwner(label: string) {
   });
 
   return { gymId, userId, email, password, setupUrl: `/setup-password?token=${rawToken}` };
-}
-
-async function withAppClient<T>(gymId: string, fn: (c: import('pg').PoolClient) => Promise<T>): Promise<T> {
-  const appUrl = process.env.DATABASE_URL_APP;
-  if (!appUrl) {
-    throw new Error('E2E blocked: DATABASE_URL_APP missing in .env.test.');
-  }
-  assertSafeTestDatabaseUrl(appUrl, 'DATABASE_URL_APP');
-  const pool = new Pool({ connectionString: appUrl, max: 1 });
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SELECT set_config('app.current_gym_id', $1, true)", [gymId]);
-    const res = await fn(client);
-    await client.query('COMMIT');
-    return res;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-    await pool.end();
-  }
 }
 
 async function seedOtherGymMember(gymId: string, phoneSuffix: string) {
@@ -137,13 +137,23 @@ async function assertNoHorizontalOverflow(page: import('@playwright/test').Page,
   expect(hasOverflow, `Horizontal overflow detected on ${label}`).toBe(false);
 }
 
-test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, reset/revocation, logout, CSV download, and cross-tenant isolation', async ({
+test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp reminder, reset/revocation, logout, CSV download, and cross-tenant isolation', async ({
   page,
 }, testInfo) => {
   const owner = await provisionUniqueOwner(testInfo.project.name);
   const otherGym = await provisionUniqueOwner(`${testInfo.project.name}-other`);
   const otherPhoneSuffix = String(Math.floor(10000000 + Math.random() * 89999999));
   const otherMember = await seedOtherGymMember(otherGym.gymId, otherPhoneSuffix);
+  const isMobile = (page.viewportSize()?.width ?? 1280) <= 820;
+
+  async function goNav(label: 'Home' | 'Members' | 'Fees' | 'Reminders' | 'Plans' | 'Reports' | 'Settings') {
+    if (isMobile && ['Plans', 'Reports', 'Settings'].includes(label)) {
+      await page.getByRole('button', { name: 'More' }).click();
+      await page.locator('#more').getByRole('link', { name: label }).click();
+    } else {
+      await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: label }).first().click();
+    }
+  }
 
   // A. Fresh single-use setup password
   await page.goto(owner.setupUrl);
@@ -154,6 +164,8 @@ test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, res
 
   // B. Invalid login returns 401 message (never 500) -> valid login
   await page.goto('/login');
+  await expect(page.getByRole('heading', { name: 'GymNiti' })).toBeVisible();
+  await assertNoHorizontalOverflow(page, 'login');
   await page.fill('#email', owner.email);
   await page.fill('#password', 'WrongPassword!123');
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -183,83 +195,85 @@ test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, res
   });
   expect(intactName).toBe(otherMember.originalName);
 
-  // C. Gym configuration
-  await page.getByRole('link', { name: 'Settings' }).click();
+  // C. Gym settings
+  await goNav('Settings');
   await expect(page).toHaveURL(/\/setup/);
-  await page.fill('#name', `E2E Verified Gym ${testInfo.project.name}`);
-  await page.getByRole('button', { name: 'Save Gym Profile' }).click();
-  await expect(page.getByText('Gym profile saved.')).toBeVisible();
+  await page.fill('#g1', `GymNiti E2E ${testInfo.project.name}`);
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByText('Saved')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'setup');
 
-  // D. Plan creation and editing
-  await page.getByRole('link', { name: 'Plans' }).click();
+  // D. Plan creation and editing via GymNiti rack & sheet
+  await goNav('Plans');
   await expect(page).toHaveURL(/\/plans/);
-  await page.getByPlaceholder('Plan name (e.g. Monthly)').fill('Monthly');
-  await page.getByPlaceholder('Days').fill('30');
-  await page.getByPlaceholder('Price (INR, e.g. 1500)').fill('1500');
-  await page.getByRole('button', { name: 'Add Plan' }).click();
+  await page.getByRole('button', { name: 'New plan' }).click();
+  await page.fill('#p1', 'Monthly');
+  await page.fill('#p2', '30');
+  await page.fill('#p3', '1500');
+  await page.locator('#plan').getByRole('button', { name: 'Save' }).click();
   await expect(page.getByText('Monthly')).toBeVisible();
   await page.getByRole('button', { name: 'Edit' }).first().click();
-  await page.getByRole('button', { name: 'Save' }).click();
-  await expect(page.getByText('Plan updated.')).toBeVisible();
+  await page.locator('#plan').getByRole('button', { name: 'Save' }).click();
   await assertNoHorizontalOverflow(page, 'plans');
 
   // E. Member registration, CSV preview/commit, search & filter
-  await page.getByRole('link', { name: 'Members' }).click();
+  await goNav('Members');
   await expect(page).toHaveURL(/\/members/);
   const todayIst = getBusinessDate(new Date(), 'Asia/Kolkata');
   const memberPhone = `98${Math.floor(10000000 + Math.random() * 89999999)}`;
-  await page.getByPlaceholder('Full name').fill('Rahul E2E');
-  await page.getByPlaceholder('Phone (+91 or 10-digit)').fill(memberPhone);
-  await page.getByPlaceholder('Initial payment INR (optional)').fill('500');
-  await page.getByRole('button', { name: 'Register Member' }).click();
-  await expect(page.getByText(/Member added\. Valid through/i)).toBeVisible();
+  await page.getByRole('button', { name: 'Add member' }).click();
+  await page.fill('#a1', 'Rahul E2E');
+  await page.fill('#a2', memberPhone);
+  await page.fill('#a5', '500');
+  await page.locator('#add').getByRole('button', { name: 'Add member' }).click();
+  await expect(page.getByRole('link', { name: 'Rahul E2E' })).toBeVisible();
 
+  // CSV Import via ... popover -> Add from list
   const csvPhone = `97${Math.floor(10000000 + Math.random() * 89999999)}`;
-  await page
-    .getByPlaceholder('name,phone,plan,start_date,opening_paid')
-    .fill(`name,phone,plan,start_date,opening_paid\nCSV Archive Target,${csvPhone},Monthly,${addDays(todayIst, -5)},700`);
-  await page.getByRole('button', { name: 'Preview CSV' }).click();
-  await expect(page.getByText(/Valid: 1, Errors: 0/i)).toBeVisible();
-  await page.getByRole('button', { name: 'Confirm & Import' }).click();
-  await expect(page.getByText(/Imported 1 members/i)).toBeVisible();
+  await page.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('button', { name: 'Add from list' }).click();
+  await page.fill(
+    '#cs',
+    `name,phone,plan,start_date,opening_paid\nCSV Archive Target,${csvPhone},Monthly,${addDays(todayIst, -5)},700`
+  );
+  await page.getByRole('button', { name: 'Check' }).click();
+  await expect(page.locator('#import').getByText('CSV Archive Target')).toBeVisible();
+  await page.locator('#import').getByRole('button', { name: 'Add 1' }).click();
+  await expect(page.getByRole('link', { name: 'CSV Archive Target' })).toBeVisible();
 
   // Search filter isolates Rahul E2E
-  await page.getByPlaceholder('Search name or phone...').fill('Rahul E2E');
-  await page.getByRole('button', { name: 'Search' }).click();
+  await page.fill('#msearch', 'Rahul E2E');
   await expect(page.getByRole('link', { name: 'Rahul E2E' })).toBeVisible();
   await assertNoHorizontalOverflow(page, 'members');
 
-  // F–J. Member detail: partial payment -> paid -> audited reversal -> re-pay -> early deferred renewal
+  // F–J. Member detail: collect remaining ₹1,000 -> undo payment -> early deferred renewal
   await page.getByRole('link', { name: 'Rahul E2E' }).first().click();
   await expect(page).toHaveURL(/\/members\/.+/);
   const rahulMemberId = page.url().split('/members/')[1]!.split('?')[0]!;
 
-  await page.getByPlaceholder('Amount INR').fill('1000');
-  await page.getByRole('button', { name: 'Record Payment' }).click();
-  await expect(page.getByText(/Fee status: paid/i)).toBeVisible();
+  await page.getByRole('button', { name: /Collect/i }).click();
+  await page.locator('#pay').getByRole('button', { name: /Received/i }).click();
+  await expect(page.getByText('Paid').first()).toBeVisible();
 
-  // Audited payment reversal via UI
-  await page.getByRole('button', { name: 'Reverse' }).first().click();
-  await page.getByPlaceholder('Reason for audited reversal').fill('E2E reversal check');
-  page.once('dialog', (d) => d.accept());
-  await page.getByRole('button', { name: 'Confirm Reversal' }).click();
-  await expect(page.getByText(/Payment reversed with audited reversal entry/i)).toBeVisible();
+  // Audited payment undo via UI sheet
+  await page.getByRole('button', { name: 'Undo' }).first().click();
+  await page.fill('#rev-r', 'E2E reversal check');
+  await page.locator('#reverse').getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByText(/undone/i).first()).toBeVisible();
 
-  // Early renewal with deferred-fee exception
-  page.once('dialog', (d) => d.accept());
-  await page.getByPlaceholder('Payment received INR (blank = ₹0)').fill('500');
-  await page.getByRole('checkbox').check();
-  await page.getByPlaceholder(/Mandatory audit note/i).fill('Approved balance next week');
-  await page.getByRole('button', { name: 'Confirm Renewal' }).click();
-  await expect(page.getByText('Upcoming Scheduled Membership')).toBeVisible();
+  // Early renewal with "later" deferred-fee switch + audit note
+  await page.fill('#rr', '500');
+  await page.locator('#rl').check();
+  await page.fill('#rn', 'Approved balance next week');
+  await page.getByRole('button', { name: 'Renew' }).click();
+  await expect(page.getByText('Next plan')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'member-detail');
 
-  // Seed a pending manual WhatsApp follow-up task for Rahul E2E BEFORE archiving
+  // Seed a pending manual WhatsApp reminder BEFORE archiving
   await seedFollowUpTask(owner.gymId, rahulMemberId, todayIst);
 
-  // K. WhatsApp follow-up click-to-chat (intercept window.open; never send real message) & outcome
-  await page.getByRole('link', { name: 'Follow-ups' }).click();
+  // K. WhatsApp manual click-to-chat reminder (intercept window.open; never send real message) & outcome
+  await goNav('Reminders');
   await expect(page).toHaveURL(/\/follow-ups/);
   await expect(page.getByText('Rahul E2E')).toBeVisible();
   await page.evaluate(() => {
@@ -269,16 +283,15 @@ test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, res
       return null;
     };
   });
-  await page.getByRole('button', { name: 'Open WhatsApp' }).first().click();
-  await expect(page.getByText(/Remember to press Send manually/i)).toBeVisible();
+  await page.getByRole('button', { name: 'Send on WhatsApp' }).first().click();
+  await expect(page.getByText('What happened?')).toBeVisible();
   const waUrl = await page.evaluate(() => (window as unknown as { __openedWaUrl?: string }).__openedWaUrl ?? '');
   expect(waUrl).toMatch(/^https:\/\/wa\.me\/91\d{10}\?text=/);
-  await page.locator('select').nth(1).selectOption('will_renew');
-  await page.getByRole('button', { name: 'Save Outcome' }).first().click();
-  await expect(page.getByText(/Saved outcome "will_renew"/i)).toBeVisible();
+  await page.getByRole('button', { name: 'Renewed' }).first().click();
+  await expect(page.getByText(/Renewed saved/i)).toBeVisible();
   await assertNoHorizontalOverflow(page, 'follow-ups');
 
-  // Archive member via API (authenticated session) & confirm removed from active list
+  // Archive member via API (authenticated session)
   const archRes = await page.request.patch(`/api/v1/members/${rahulMemberId}`, {
     headers: { origin: appOrigin, 'content-type': 'application/json' },
     data: { isArchived: true },
@@ -286,7 +299,7 @@ test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, res
   expect(archRes.ok()).toBe(true);
 
   // L–M. Reports & CSV download validation
-  await page.getByRole('link', { name: 'Reports' }).click();
+  await goNav('Reports');
   await expect(page).toHaveURL(/\/reports/);
   await assertNoHorizontalOverflow(page, 'reports');
   const csvRes = await page.request.get('/api/v1/reports/export?type=monthly-collections');
@@ -316,7 +329,12 @@ test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, res
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page).toHaveURL(/\/dashboard/);
 
-  await page.getByRole('button', { name: 'Log out' }).click();
+  if (isMobile) {
+    await page.getByRole('button', { name: 'More' }).click();
+    await page.locator('#more').getByRole('button', { name: 'Log out' }).click();
+  } else {
+    await page.getByRole('button', { name: 'Log out' }).click();
+  }
   await expect(page).toHaveURL(/\/login/);
   const meAfterLogout = await page.request.get('/api/v1/auth/me');
   expect(meAfterLogout.status()).toBe(401);

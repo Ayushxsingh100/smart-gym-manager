@@ -10,7 +10,7 @@ export async function GET(request: NextRequest) {
 
   const type = request.nextUrl.searchParams.get('type') ?? 'daily';
   let csv = '';
-  let filename = 'smart-gym-report.csv';
+  let filename = 'gymniti-report.csv';
 
   if (type === 'monthly-collections') {
     const month = request.nextUrl.searchParams.get('month') ?? undefined;

@@ -172,15 +172,18 @@ export async function listMembers(
          m.id, m.member_code, m.full_name, m.phone_e164, m.phone_display, m.notes, m.is_archived, m.created_at,
          cur.id AS membership_id,
          cur.plan_name_snapshot,
+         cur.duration_days_snapshot,
          cur.start_date,
          cur.end_date,
          cur.effective_status,
+         cur.has_successor,
+         fo.id AS fee_id,
          fo.amount_due_paise,
          fo.amount_paid_paise,
          fo.status AS fee_status
        FROM members m
        LEFT JOIN LATERAL (
-         SELECT id, plan_name_snapshot, start_date, end_date, effective_status
+         SELECT id, plan_name_snapshot, duration_days_snapshot, start_date, end_date, effective_status, has_successor
          FROM v_memberships_effective v
          WHERE v.gym_id = m.gym_id AND v.member_id = m.id
          ORDER BY
@@ -214,9 +217,12 @@ export async function listMembers(
       is_archived: Boolean(r.is_archived),
       membership_id: r.membership_id ? String(r.membership_id) : null,
       plan_name: r.plan_name_snapshot ? String(r.plan_name_snapshot) : null,
+      duration_days: r.duration_days_snapshot !== null && r.duration_days_snapshot !== undefined ? Number(r.duration_days_snapshot) : null,
       start_date: r.start_date ? String(r.start_date).slice(0, 10) : null,
       end_date: r.end_date ? String(r.end_date).slice(0, 10) : null,
       effective_status: r.effective_status ? String(r.effective_status) : null,
+      has_successor: Boolean(r.has_successor),
+      fee_id: r.fee_id ? String(r.fee_id) : null,
       amount_due_paise: r.amount_due_paise !== null && r.amount_due_paise !== undefined ? serializePaise(String(r.amount_due_paise)) : null,
       amount_paid_paise: r.amount_paid_paise !== null && r.amount_paid_paise !== undefined ? serializePaise(String(r.amount_paid_paise)) : null,
       fee_status: r.fee_status ? String(r.fee_status) : null,

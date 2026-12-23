@@ -1,16 +1,28 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { AppNav } from '@/components/AppNav';
+import { AppShell } from '@/components/AppShell';
+import { MemberPlate, MoneyWheel } from '@/components/GymNitiPlates';
+import {
+  CollectSheet,
+  OkSheet,
+  ToastBanner,
+  type CollectTarget,
+} from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
+import { getMemberPlateVisual } from '@/lib/ui-format';
 
 interface FeeRow {
   id: string;
   membership_id: string;
+  member_id: string;
   member_name: string;
   phone_e164: string;
   plan_name: string;
+  start_date: string;
+  end_date: string;
   due_date: string;
   amount_due_paise: string;
   amount_paid_paise: string;
@@ -21,143 +33,203 @@ interface FeeRow {
 export default function FeesPage() {
   const router = useRouter();
   const [fees, setFees] = useState<FeeRow[]>([]);
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [amounts, setAmounts] = useState<Record<string, string>>({});
-  const [submittingId, setSubmittingId] = useState<string | null>(null);
-  const payKeysRef = useRef<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [filter, setFilter] = useState<'all' | 'unpaid' | 'paid'>('all');
+  const [collectTarget, setCollectTarget] = useState<CollectTarget | null>(null);
+  const [okState, setOkState] = useState<{ big: string; small?: string } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
-  async function load(st = statusFilter) {
-    const qs = st && st !== 'all' ? `?status=${st}` : '';
-    const res = await fetch(`/api/v1/fees${qs}`);
-    if (res.status === 401) {
-      router.push('/login');
-      return;
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2600);
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('/api/v1/fees');
+      if (res.status === 401) {
+        router.push('/login');
+        return;
+      }
+      const data = await res.json();
+      if (res.ok) setFees(data.fees ?? []);
+      else showToast(data.error ?? 'Could not load fees');
+    } catch {
+      showToast('Network error');
     }
-    const data = await res.json();
-    if (res.ok) setFees(data.fees ?? []);
-    else setError(data.error ?? 'Failed to load fees');
   }
 
   useEffect(() => {
-    load().catch(() => setError('Network error'));
+    load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function onRecordPayment(fee: FeeRow) {
-    const amountRupees = amounts[fee.id]?.trim();
-    if (!amountRupees || submittingId === fee.id) return;
-    setError(null);
-    setStatus(null);
-    setSubmittingId(fee.id);
-    const keyScope = `${fee.id}:${amountRupees}`;
-    const idempotencyKey =
-      payKeysRef.current[keyScope] ?? (payKeysRef.current[keyScope] = `ui-pay-${crypto.randomUUID()}`);
-    try {
-      const res = await fetch(`/api/v1/fees/${fee.id}/payments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          amountRupees,
-          paymentDate: new Date().toISOString().slice(0, 10),
-          paymentMethodNote: 'manual_owner_confirmed',
-          idempotencyKey,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error ?? 'Payment failed');
-        return;
-      }
-      delete payKeysRef.current[keyScope];
-      setAmounts((prev) => ({ ...prev, [fee.id]: '' }));
-      setStatus(`Recorded payment for ${fee.member_name}. Status: ${data.feeStatus}.`);
-      await load();
-    } finally {
-      setSubmittingId(null);
-    }
-  }
+  const totalPaidPaise = fees.reduce((acc, f) => acc + BigInt(f.amount_paid_paise), 0n);
+  const totalPendingPaise = fees.reduce((acc, f) => acc + BigInt(f.outstanding_paise), 0n);
+
+  const openFees = fees.filter((f) => BigInt(f.outstanding_paise) > 0n);
+  const paidFees = fees.filter((f) => BigInt(f.outstanding_paise) === 0n);
 
   return (
-    <div>
-      <AppNav />
-      <div className="space-y-4">
-        <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-          <div>
-            <h1 className="text-lg font-semibold">Fee Tracking</h1>
-            <p className="text-xs text-slate-500">Manual owner-confirmed payments only (no payment gateway)</p>
+    <AppShell pageId="p-fees">
+      <header className="head">
+        <h1>Fees</h1>
+        <div className="seg" role="radiogroup" aria-label="Filter fees">
+          <label>
+            <input
+              type="radio"
+              name="fstate"
+              value="all"
+              checked={filter === 'all'}
+              onChange={() => setFilter('all')}
+            />
+            <span>All</span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="fstate"
+              value="unpaid"
+              checked={filter === 'unpaid'}
+              onChange={() => setFilter('unpaid')}
+            />
+            <span>Pending</span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="fstate"
+              value="paid"
+              checked={filter === 'paid'}
+              onChange={() => setFilter('paid')}
+            />
+            <span>Paid</span>
+          </label>
+        </div>
+      </header>
+
+      <section className="card money">
+        <MoneyWheel
+          receivedPaise={totalPaidPaise}
+          pendingPaise={totalPendingPaise}
+          label={`${formatInr(totalPaidPaise)} received, ${formatInr(totalPendingPaise)} pending`}
+        />
+        <div>
+          <span className="sub">Received</span>
+          <strong data-v="collected">{formatInr(totalPaidPaise)}</strong>
+        </div>
+        <div className="due">
+          <span className="sub">Pending</span>
+          <strong data-v="due">{formatInr(totalPendingPaise)}</strong>
+        </div>
+      </section>
+
+      {filter !== 'paid' && (
+        <section id="sec-open">
+          <div className="h2row">
+            <h2>Pending</h2>
           </div>
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              load(e.target.value);
-            }}
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
-          >
-            <option value="all">All</option>
-            <option value="unpaid">Unpaid</option>
-            <option value="partially_paid">Partially paid</option>
-            <option value="paid">Paid</option>
-          </select>
-        </section>
-
-        {error && <p className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-        {status && <p className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700">{status}</p>}
-
-        <section className="space-y-2">
-          {fees.length === 0 ? (
-            <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-              No fee records found.
-            </p>
-          ) : (
-            fees.map((f) => (
-              <div key={f.id} className="space-y-2 rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-                <div className="flex items-start justify-between">
-                  <div>
-                    <p className="font-medium text-slate-900">{f.member_name}</p>
-                    <p className="text-xs text-slate-600">
-                      {f.plan_name} · Due {f.due_date}
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium capitalize">
-                    {f.status.replace('_', ' ')}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-2 text-xs">
-                  <div>
-                    <span className="text-slate-500">Due:</span> {formatInr(f.amount_due_paise)}
-                  </div>
-                  <div>
-                    <span className="text-slate-500">Paid:</span> {formatInr(f.amount_paid_paise)}
-                  </div>
-                  <div className="font-medium text-red-700">
-                    Bal: {formatInr(f.outstanding_paise)}
-                  </div>
-                </div>
-                {f.status !== 'paid' && (
-                  <div className="flex gap-2">
-                    <input
-                      placeholder="Amount INR"
-                      value={amounts[f.id] ?? ''}
-                      onChange={(e) => setAmounts((prev) => ({ ...prev, [f.id]: e.target.value }))}
-                      className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+          <div className="list people fees owed" id="tocollect">
+            {openFees.length === 0 ? (
+              <p className="empty" id="nodues">
+                All paid
+              </p>
+            ) : (
+              openFees.map((f) => {
+                const paid = BigInt(f.amount_paid_paise);
+                const owed = BigInt(f.outstanding_paise);
+                const vis = getMemberPlateVisual({
+                  effectiveStatus: 'expiring',
+                  startDate: f.start_date,
+                  endDate: f.end_date,
+                });
+                return (
+                  <div key={f.id} className="row face has open" data-state="unpaid">
+                    <MemberPlate
+                      name={f.member_name}
+                      pct={vis.pct}
+                      ringColor={vis.ringColor}
+                      trackColor={vis.trackColor}
                     />
-                    <button
-                      type="button"
-                      onClick={() => onRecordPayment(f)}
-                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-                    >
-                      Record Payment
-                    </button>
+                    <Link className="grow name" href={`/members/${f.member_id}`}>
+                      {f.member_name}
+                    </Link>
+                    <span className="col sub days part">
+                      {paid > 0n ? `${formatInr(paid)} paid` : f.plan_name}
+                    </span>
+                    <span className="col owe">
+                      <span className="red">{formatInr(owed)} pending</span>
+                    </span>
+                    <span className="next act">
+                      <button
+                        type="button"
+                        className="btn pay"
+                        onClick={() =>
+                          setCollectTarget({
+                            feeId: f.id,
+                            memberName: f.member_name,
+                            pendingPaise: owed,
+                          })
+                        }
+                      >
+                        Collect <span className="da">{formatInr(owed)}</span>
+                      </button>
+                    </span>
                   </div>
-                )}
-              </div>
-            ))
-          )}
+                );
+              })
+            )}
+          </div>
         </section>
-      </div>
-    </div>
+      )}
+
+      {filter !== 'unpaid' && (
+        <section id="sec-paid">
+          <div className="h2row">
+            <h2>Paid</h2>
+          </div>
+          <div className="list people fees" id="settled">
+            {paidFees.length === 0 ? (
+              <p className="empty">No paid fees yet</p>
+            ) : (
+              paidFees.map((f) => {
+                const vis = getMemberPlateVisual({
+                  effectiveStatus: 'active',
+                  startDate: f.start_date,
+                  endDate: f.end_date,
+                });
+                return (
+                  <div key={f.id} className="row face has" data-state="paid">
+                    <MemberPlate
+                      name={f.member_name}
+                      pct={vis.pct}
+                      ringColor={vis.ringColor}
+                      trackColor={vis.trackColor}
+                    />
+                    <Link className="grow name" href={`/members/${f.member_id}`}>
+                      {f.member_name}
+                    </Link>
+                    <span className="col sub days part">{f.plan_name}</span>
+                    <span className="col got">{formatInr(f.amount_due_paise)}</span>
+                    <span className="next act" />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+
+      <CollectSheet
+        target={collectTarget}
+        onClose={() => setCollectTarget(null)}
+        onCollected={async (amt, name) => {
+          setOkState({ big: amt, small: `Received from ${name}` });
+          await load();
+        }}
+      />
+
+      <OkSheet state={okState} onClose={() => setOkState(null)} />
+      <ToastBanner message={toast} />
+    </AppShell>
   );
 }

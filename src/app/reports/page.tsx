@@ -1,21 +1,30 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { AppNav } from '@/components/AppNav';
+import { AppShell } from '@/components/AppShell';
+import {
+  IcoChevLeft,
+  IcoChevRight,
+  IcoDownload,
+} from '@/components/GymNitiIcons';
+import { MemberPlate, PlanDisc } from '@/components/GymNitiPlates';
+import { ToastBanner } from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
+import {
+  formatMonthLabel,
+  formatShortDate,
+  getMemberPlateVisual,
+  getTodayIstIso,
+  shiftYearMonth,
+} from '@/lib/ui-format';
 
-interface DailySummary {
-  report_date: string;
-  capture_mode: string;
-  total_members: number;
-  active_members: number;
-  scheduled_members: number;
-  expiring_members: number;
-  expired_members: number;
-  prev_day_collections_paise: string;
-  outstanding_fees_paise: string;
-  pending_follow_ups: number;
+interface DashboardData {
+  totalMembers: number;
+  expiringMembers: number;
+  expiredMembers: number;
+  pendingFollowUps: number;
 }
 
 interface MonthlyReport {
@@ -23,191 +32,205 @@ interface MonthlyReport {
   netCollectionsPaise: string;
   openingBalancesPaise: string;
   manualReversalsPaise: string;
+  byPlan?: Array<{ planName: string; durationDays: number; totalPaise: string }>;
 }
 
 interface RenewalRow {
   id: string;
+  member_id: string;
   member_name: string;
   plan_name: string;
-  renewal_type: string;
+  duration_days: number;
   start_date: string;
   end_date: string;
   effective_status: string;
-  deferred_fee_approved: boolean;
-  deferred_fee_note: string | null;
-  amount_due_paise: string;
   amount_paid_paise: string;
-  fee_status: string;
 }
 
 export default function ReportsPage() {
   const router = useRouter();
-  const [summaries, setSummaries] = useState<DailySummary[]>([]);
+  const currentMonth = getTodayIstIso().slice(0, 7);
+  const [month, setMonth] = useState(currentMonth);
   const [monthly, setMonthly] = useState<MonthlyReport | null>(null);
   const [renewals, setRenewals] = useState<RenewalRow[]>([]);
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
-  const [error, setError] = useState<string | null>(null);
+  const [dash, setDash] = useState<DashboardData | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2600);
+  }
 
   async function loadReports(targetMonth = month) {
     try {
-      const [dRes, mRes, rRes] = await Promise.all([
-        fetch('/api/v1/reports/daily'),
+      const [mRes, rRes, dRes] = await Promise.all([
         fetch(`/api/v1/reports/monthly-collections?month=${encodeURIComponent(targetMonth)}`),
-        fetch('/api/v1/reports/renewals'),
+        fetch(`/api/v1/reports/renewals?fromDate=${targetMonth}-01&toDate=${targetMonth}-31`),
+        fetch('/api/v1/dashboard'),
       ]);
-      if (dRes.status === 401 || mRes.status === 401 || rRes.status === 401) {
+      if (mRes.status === 401 || rRes.status === 401 || dRes.status === 401) {
         router.push('/login');
         return;
       }
-      const dJson = await dRes.json();
       const mJson = await mRes.json();
       const rJson = await rRes.json();
-      if (dRes.ok) setSummaries(dJson.summaries ?? []);
+      const dJson = await dRes.json();
       if (mRes.ok) setMonthly(mJson.report ?? null);
       if (rRes.ok) setRenewals(rJson.report?.renewals ?? []);
+      if (dRes.ok) setDash(dJson.dashboard ?? null);
     } catch {
-      setError('Could not load reports');
+      showToast('Could not load reports');
     }
   }
 
   useEffect(() => {
-    loadReports();
+    loadReports(month);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [month]);
+
+  const byPlan = monthly?.byPlan ?? [];
 
   return (
-    <div>
-      <AppNav />
-      <div className="space-y-4">
-        <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-          <h1 className="text-lg font-semibold">Reports & CSV Exports</h1>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <a
-              href="/api/v1/reports/export?type=daily"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Export Daily Summaries CSV
-            </a>
-            <a
-              href={`/api/v1/reports/export?type=monthly-collections&month=${encodeURIComponent(month)}`}
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Export Monthly Collections CSV
-            </a>
-            <a
-              href="/api/v1/reports/export?type=renewals"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Export Renewals CSV
-            </a>
+    <AppShell pageId="p-reports">
+      <header className="head">
+        <h1>Reports</h1>
+        <div className="month">
+          <button
+            type="button"
+            aria-label="Previous month"
+            onClick={() => setMonth((m) => shiftYearMonth(m, -1))}
+          >
+            <IcoChevLeft />
+          </button>
+          <b id="moname">{formatMonthLabel(month)}</b>
+          <button
+            type="button"
+            aria-label="Next month"
+            disabled={month >= currentMonth}
+            onClick={() => setMonth((m) => shiftYearMonth(m, 1))}
+          >
+            <IcoChevRight />
+          </button>
+        </div>
+      </header>
+
+      <section className="hero">
+        <span className="sub">Received</span>
+        <strong data-v="collected">
+          {monthly ? formatInr(monthly.netCollectionsPaise) : '—'}
+        </strong>
+        {byPlan.length > 0 && (
+          <div className="by">
+            {byPlan.map((bp) => (
+              <div key={bp.planName}>
+                <PlanDisc days={bp.durationDays} mini size={54} />
+                <span>
+                  <b>{formatInr(bp.totalPaise)}</b>
+                  <span className="sub">{bp.planName}</span>
+                </span>
+              </div>
+            ))}
           </div>
-        </section>
+        )}
+      </section>
 
-        {error && <p className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-
-        {/* Monthly Collections */}
-        <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">Monthly Collections ({monthly?.month ?? month})</h2>
-            <div className="flex items-center gap-2">
-              <input
-                type="month"
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-                className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => loadReports(month)}
-                className="rounded-lg bg-slate-100 px-3 py-1 text-xs font-medium hover:bg-slate-200"
-              >
-                Load
-              </button>
-            </div>
-          </div>
-          {monthly && (
-            <div className="mt-3 grid grid-cols-3 gap-3 text-xs">
-              <div>
-                <p className="text-slate-500">Net Collections</p>
-                <p className="text-base font-semibold text-emerald-700">
-                  {formatInr(monthly.netCollectionsPaise)}
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-500">Reversals</p>
-                <p className="text-base font-semibold text-red-700">
-                  {formatInr(monthly.manualReversalsPaise)}
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-500">Opening Balances (excl.)</p>
-                <p className="text-base font-semibold text-slate-700">
-                  {formatInr(monthly.openingBalancesPaise)}
-                </p>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Renewals Report (FR-30) */}
-        <section className="space-y-2">
-          <h2 className="text-sm font-semibold text-slate-800">Membership Renewals Report</h2>
-          {renewals.length === 0 ? (
-            <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-              No renewals recorded in the current period.
-            </p>
-          ) : (
-            renewals.map((r) => (
-              <div key={r.id} className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200 text-xs">
-                <div className="flex items-center justify-between">
-                  <p className="font-medium text-slate-900">
-                    {r.member_name} — {r.plan_name}
-                  </p>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 capitalize text-slate-700">
-                    {r.renewal_type.replace('_', ' ')}
-                  </span>
-                </div>
-                <p className="mt-1 text-slate-600">
-                  {r.start_date} → {r.end_date} ({r.effective_status}) · Paid {formatInr(r.amount_paid_paise)} /{' '}
-                  {formatInr(r.amount_due_paise)}
-                </p>
-                {r.deferred_fee_approved && (
-                  <p className="mt-1 text-amber-800">Deferred-fee note: {r.deferred_fee_note}</p>
-                )}
-              </div>
-            ))
-          )}
-        </section>
-
-        {/* Retained Daily Summaries */}
-        <section className="space-y-2">
-          <h2 className="text-sm font-semibold text-slate-800">Retained Daily Summaries</h2>
-          {summaries.length === 0 ? (
-            <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-              No daily summaries generated yet. They are produced by the 08:00 AM IST background worker.
-            </p>
-          ) : (
-            summaries.map((s) => (
-              <div key={s.report_date} className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-                <div className="flex items-center justify-between">
-                  <p className="font-medium text-slate-900">{s.report_date}</p>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
-                    {s.capture_mode}
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-slate-600">
-                  Total: {s.total_members} · Active: {s.active_members} · Expiring: {s.expiring_members} ·
-                  Expired: {s.expired_members} · Scheduled: {s.scheduled_members}
-                </p>
-                <p className="mt-1 text-xs text-slate-600">
-                  Prev Day Collections: {formatInr(s.prev_day_collections_paise)} · Outstanding:{' '}
-                  {formatInr(s.outstanding_fees_paise)} · Pending Follow-ups: {s.pending_follow_ups}
-                </p>
-              </div>
-            ))
-          )}
-        </section>
+      <div className="h2row">
+        <h2>Renewed</h2>
       </div>
-    </div>
+      <div className="list">
+        {renewals.length === 0 ? (
+          <p className="empty">No renewals this month</p>
+        ) : (
+          renewals.map((r) => {
+            const vis = getMemberPlateVisual({
+              effectiveStatus: r.effective_status,
+              startDate: r.start_date,
+              endDate: r.end_date,
+              durationDays: r.duration_days,
+            });
+            return (
+              <Link key={r.id} className="row face" href={`/members/${r.member_id}`}>
+                <MemberPlate
+                  name={r.member_name}
+                  pct={vis.pct}
+                  ringColor={vis.ringColor}
+                  trackColor={vis.trackColor}
+                />
+                <span className="grow">
+                  <span className="name">{r.member_name}</span>
+                  <br />
+                  <span className="small sub">
+                    {formatShortDate(r.start_date)} – {formatShortDate(r.end_date)}
+                  </span>
+                </span>
+                <span>{formatInr(r.amount_paid_paise)}</span>
+              </Link>
+            );
+          })
+        )}
+      </div>
+
+      <div className="h2row">
+        <h2>Download</h2>
+      </div>
+      <div className="list">
+        <a className="row" href="/api/v1/reports/export?type=daily">
+          <span className="grow">Every day</span>
+          <span className="link">
+            <IcoDownload />
+          </span>
+        </a>
+        <a
+          className="row"
+          href={`/api/v1/reports/export?type=monthly-collections&month=${encodeURIComponent(month)}`}
+        >
+          <span className="grow">This month</span>
+          <span className="link">
+            <IcoDownload />
+          </span>
+        </a>
+        <a className="row" href="/api/v1/reports/export?type=renewals">
+          <span className="grow">Renewals</span>
+          <span className="link">
+            <IcoDownload />
+          </span>
+        </a>
+      </div>
+
+      <details>
+        <summary>
+          More numbers
+          <IcoChevRight />
+        </summary>
+        <div className="list">
+          <div className="row">
+            <span className="grow">Members</span>
+            <span className="sub">{dash?.totalMembers ?? '—'}</span>
+          </div>
+          <div className="row">
+            <span className="grow">Ending soon</span>
+            <span className="sub">{dash?.expiringMembers ?? '—'}</span>
+          </div>
+          <div className="row">
+            <span className="grow">Ended</span>
+            <span className="sub">{dash?.expiredMembers ?? '—'}</span>
+          </div>
+          <div className="row">
+            <span className="grow">Reminders</span>
+            <span className="sub">{dash?.pendingFollowUps ?? '—'}</span>
+          </div>
+          <div className="row">
+            <span className="grow">Payments undone</span>
+            <span className="sub">{monthly ? formatInr(monthly.manualReversalsPaise) : '—'}</span>
+          </div>
+          <div className="row">
+            <span className="grow">Old balance</span>
+            <span className="sub">{monthly ? formatInr(monthly.openingBalancesPaise) : '—'}</span>
+          </div>
+        </div>
+      </details>
+
+      <ToastBanner message={toast} />
+    </AppShell>
   );
 }

@@ -26,7 +26,7 @@ export async function GET() {
     status: 200,
     headers: {
       'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': 'attachment; filename="smart-gym-members.csv"',
+      'Content-Disposition': 'attachment; filename="gymniti-members.csv"',
       'X-Content-Type-Options': 'nosniff',
     },
   });

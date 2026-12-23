@@ -8,6 +8,7 @@ export interface PlanDto {
   duration_days: number;
   price_paise: string;
   is_active: boolean;
+  member_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -19,6 +20,7 @@ function mapPlanRow(row: Record<string, unknown>): PlanDto {
     duration_days: Number(row.duration_days),
     price_paise: serializePaise(String(row.price_paise)),
     is_active: Boolean(row.is_active),
+    member_count: row.member_count !== undefined && row.member_count !== null ? Number(row.member_count) : undefined,
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
   };
@@ -27,10 +29,19 @@ function mapPlanRow(row: Record<string, unknown>): PlanDto {
 export async function listPlans(gymId: string, includeInactive = false): Promise<PlanDto[]> {
   return withTenantTx('app', gymId, async (client) => {
     const res = await client.query(
-      `SELECT id, name, duration_days, price_paise, is_active, created_at, updated_at
-       FROM membership_plans
-       WHERE gym_id = $1 ${includeInactive ? '' : 'AND is_active = TRUE'}
-       ORDER BY is_active DESC, duration_days ASC, lower(name) ASC`,
+      `SELECT p.id, p.name, p.duration_days, p.price_paise, p.is_active, p.created_at, p.updated_at,
+              (
+                SELECT COUNT(DISTINCT v.member_id)::int
+                FROM v_memberships_effective v
+                JOIN members m ON m.gym_id = v.gym_id AND m.id = v.member_id
+                WHERE v.gym_id = p.gym_id
+                  AND v.plan_id = p.id
+                  AND m.is_archived = FALSE
+                  AND v.effective_status IN ('active', 'expiring', 'scheduled')
+              ) AS member_count
+       FROM membership_plans p
+       WHERE p.gym_id = $1 ${includeInactive ? '' : 'AND p.is_active = TRUE'}
+       ORDER BY p.is_active DESC, p.duration_days ASC, lower(p.name) ASC`,
       [gymId]
     );
     return res.rows.map(mapPlanRow);

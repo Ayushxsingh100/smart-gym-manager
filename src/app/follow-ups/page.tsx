@@ -1,11 +1,21 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { AppNav } from '@/components/AppNav';
+import { AppShell } from '@/components/AppShell';
+import { IcoCheck } from '@/components/GymNitiIcons';
+import { MemberPlate } from '@/components/GymNitiPlates';
+import { ToastBanner } from '@/components/Sheets';
+import {
+  daysDiffIso,
+  getTodayIstIso,
+  humanOutcome,
+} from '@/lib/ui-format';
 
 interface FollowUpRow {
   id: string;
+  member_id: string;
   member_name: string;
   phone_e164: string;
   plan_name_snapshot: string;
@@ -20,32 +30,50 @@ interface FollowUpRow {
   cancelled_reason: string | null;
 }
 
+const OUTCOMES = [
+  { label: 'Sent', value: 'owner_marked_sent' },
+  { label: 'Renewed', value: 'renewed' },
+  { label: 'No reply', value: 'no_response' },
+  { label: 'Left gym', value: 'not_interested' },
+] as const;
+
 export default function FollowUpsPage() {
   const router = useRouter();
   const [rows, setRows] = useState<FollowUpRow[]>([]);
-  const [filter, setFilter] = useState('pending_queue');
-  const [outcomes, setOutcomes] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [tab, setTab] = useState<'pending' | 'done'>('pending');
+  const [toast, setToast] = useState<string | null>(null);
+  const [pendingCount, setPendingCount] = useState(0);
 
-  async function load(st = filter) {
-    const res = await fetch(`/api/v1/follow-ups?status=${st}`);
-    if (res.status === 401) {
-      router.push('/login');
-      return;
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2600);
+  }
+
+  async function load(activeTab = tab) {
+    try {
+      const [listRes, countRes] = await Promise.all([
+        fetch(`/api/v1/follow-ups?status=${activeTab === 'pending' ? 'pending_queue' : 'completed'}`),
+        fetch('/api/v1/follow-ups?status=pending_queue'),
+      ]);
+      if (listRes.status === 401 || countRes.status === 401) {
+        router.push('/login');
+        return;
+      }
+      const listData = await listRes.json();
+      const countData = await countRes.json();
+      if (listRes.ok) setRows(listData.followUps ?? []);
+      if (countRes.ok) setPendingCount((countData.followUps ?? []).length);
+    } catch {
+      showToast('Network error');
     }
-    const data = await res.json();
-    if (res.ok) setRows(data.followUps ?? []);
-    else setError(data.error ?? 'Failed to load follow-ups');
   }
 
   useEffect(() => {
-    load().catch(() => setError('Network error'));
+    load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function onOpenWhatsApp(task: FollowUpRow) {
-    setError(null);
+  async function onSendWhatsApp(task: FollowUpRow) {
     const res = await fetch(`/api/v1/follow-ups/${task.id}/open-whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -53,17 +81,15 @@ export default function FollowUpsPage() {
     });
     const data = await res.json();
     if (!res.ok) {
-      setError(data.error ?? 'Could not open WhatsApp');
+      showToast(data.error ?? 'Could not open WhatsApp');
       return;
     }
     window.open(data.deepLink, '_blank', 'noopener,noreferrer');
-    setStatus('WhatsApp link opened. Remember to press Send manually (delivery is never assumed).');
+    showToast('WhatsApp opens. Press Send there.');
     await load();
   }
 
-  async function onSaveOutcome(task: FollowUpRow) {
-    const outcome = outcomes[task.id] ?? 'owner_marked_sent';
-    setError(null);
+  async function onPickOutcome(task: FollowUpRow, outcome: string, label: string) {
     const res = await fetch(`/api/v1/follow-ups/${task.id}/outcome`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -71,108 +97,132 @@ export default function FollowUpsPage() {
     });
     if (!res.ok) {
       const data = await res.json();
-      setError(data.error ?? 'Could not save outcome');
+      showToast(data.error ?? 'Could not save');
       return;
     }
-    setStatus(`Saved outcome "${outcome}" for ${task.member_name}.`);
+    showToast(`${label} saved for ${task.member_name}`);
     await load();
   }
 
+  const todayIst = getTodayIstIso();
+
   return (
-    <div>
-      <AppNav />
-      <div className="space-y-4">
-        <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-          <div>
-            <h1 className="text-lg font-semibold">Renewal Follow-ups</h1>
-            <p className="text-xs text-slate-500">Manual WhatsApp click-to-chat · Owner presses Send</p>
+    <AppShell pageId="p-follow-ups" pendingCountOverride={pendingCount}>
+      <header className="head">
+        <h1>Reminders</h1>
+        <div className="seg" role="radiogroup" aria-label="Filter reminders">
+          <label>
+            <input
+              type="radio"
+              name="fq"
+              value="pending"
+              checked={tab === 'pending'}
+              onChange={() => {
+                setTab('pending');
+                load('pending');
+              }}
+            />
+            <span>To send</span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="fq"
+              value="done"
+              checked={tab === 'done'}
+              onChange={() => {
+                setTab('done');
+                load('done');
+              }}
+            />
+            <span>Done</span>
+          </label>
+        </div>
+      </header>
+
+      <div className="cards">
+        {rows.length === 0 ? (
+          <div className="clear" id="allclear">
+            <span className="ring">
+              <IcoCheck />
+            </span>
+            <span>{tab === 'done' ? 'Nothing here yet' : 'All done'}</span>
           </div>
-          <select
-            value={filter}
-            onChange={(e) => {
-              setFilter(e.target.value);
-              load(e.target.value);
-            }}
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
-          >
-            <option value="pending_queue">Pending queue</option>
-            <option value="completed">Completed</option>
-            <option value="cancelled_renewed">Cancelled (renewed)</option>
-            <option value="all">All</option>
-          </select>
-        </section>
+        ) : (
+          rows.map((t) => {
+            const diff = daysDiffIso(todayIst, t.end_date) + 1;
+            const ended = diff <= 0;
+            const ringColor = ended ? '#FF3B30' : diff <= 7 ? '#FF9500' : '#34C759';
+            const trackColor = ended ? '#FF3B30' : diff <= 7 ? '#FFDDAE' : '#CDEFD5';
+            const pct = ended ? 100 : Math.max(4, Math.min(100, Math.round((diff / 30) * 100)));
+            const showAfter = t.status === 'whatsapp_opened' || t.channel === 'phone_call';
 
-        {error && <p className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-        {status && <p className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700">{status}</p>}
-
-        <section className="space-y-2">
-          {rows.length === 0 ? (
-            <p className="rounded-xl bg-white p-4 text-sm text-slate-500 ring-1 ring-slate-200">
-              No follow-up tasks in this view.
-            </p>
-          ) : (
-            rows.map((t) => (
-              <div key={t.id} className="space-y-2 rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="font-medium text-slate-900">
-                      {t.member_name}{' '}
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">{t.milestone}</span>
-                      {t.is_catchup && (
-                        <span className="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
-                          Catch-up
-                        </span>
-                      )}
-                    </p>
-                    <p className="text-xs text-slate-600">
-                      {t.phone_e164} · {t.plan_name_snapshot} · Ends {t.end_date}
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-700">
-                    {t.status.replace('_', ' ')}
-                  </span>
-                </div>
-                {t.message_text && (
-                  <p className="rounded-lg bg-slate-50 p-2 text-xs text-slate-700">{t.message_text}</p>
-                )}
-                {(t.status === 'pending' || t.status === 'whatsapp_opened') && (
-                  <div className="flex flex-wrap gap-2">
-                    {t.channel === 'whatsapp_manual' && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenWhatsApp(t)}
-                        className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
-                      >
-                        Open WhatsApp
-                      </button>
+            return (
+              <article key={t.id} className="card">
+                <Link className="who" href={`/members/${t.member_id}`}>
+                  <MemberPlate
+                    name={t.member_name}
+                    pct={pct}
+                    ringColor={ringColor}
+                    trackColor={trackColor}
+                  />
+                  <span className="grow name">{t.member_name}</span>
+                  <span className={`level ${ended ? 'red' : 'amber'}`}>
+                    {ended ? (
+                      <b className="word">Ended</b>
+                    ) : (
+                      <>
+                        <b>{diff}</b> {diff === 1 ? 'day left' : 'days left'}
+                      </>
                     )}
-                    <select
-                      value={outcomes[t.id] ?? 'owner_marked_sent'}
-                      onChange={(e) => setOutcomes((prev) => ({ ...prev, [t.id]: e.target.value }))}
-                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                    >
-                      <option value="owner_marked_sent">Owner marked sent</option>
-                      <option value="will_renew">Will renew</option>
-                      <option value="renewed">Renewed</option>
-                      <option value="callback_requested">Callback requested</option>
-                      <option value="no_response">No response</option>
-                      <option value="not_interested">Not interested</option>
-                      <option value="invalid_number">Invalid number</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => onSaveOutcome(t)}
-                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
-                    >
-                      Save Outcome
-                    </button>
+                  </span>
+                </Link>
+
+                {t.message_text && <p className="bubble">{t.message_text}</p>}
+
+                {tab === 'done' ? (
+                  <p className="sub">{humanOutcome(t.outcome) || 'Done'}</p>
+                ) : !showAfter && t.channel === 'whatsapp_manual' ? (
+                  <button
+                    type="button"
+                    className="btn wa big send"
+                    onClick={() => onSendWhatsApp(t)}
+                  >
+                    Send on WhatsApp
+                  </button>
+                ) : (
+                  <div className="after">
+                    {t.channel === 'phone_call' && (
+                      <a
+                        className="btn go big"
+                        href={`tel:${t.phone_e164}`}
+                        style={{ marginBottom: 14 }}
+                      >
+                        Call {t.member_name.split(' ')[0]}
+                      </a>
+                    )}
+                    <p className="ask">What happened?</p>
+                    <div className="outs">
+                      {OUTCOMES.map((o) => (
+                        <button
+                          key={o.value}
+                          type="button"
+                          className="btn"
+                          onClick={() => onPickOutcome(t, o.value, o.label)}
+                        >
+                          {o.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
-              </div>
-            ))
-          )}
-        </section>
+              </article>
+            );
+          })
+        )}
       </div>
-    </div>
+
+      <ToastBanner message={toast} />
+    </AppShell>
   );
 }

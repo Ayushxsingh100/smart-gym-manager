@@ -20,7 +20,7 @@ const REQUIRED_ENV = [
 
 let failed = false;
 
-console.log('=== Smart Gym Manager — Environment Prerequisite Check ===');
+console.log('=== GymNiti — Environment Prerequisite Check ===');
 
 const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
 if (nodeMajor >= 20) {

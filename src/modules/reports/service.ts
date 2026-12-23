@@ -116,9 +116,12 @@ export async function getMonthlyCollectionReport(gymId: string, yearMonth?: stri
       `SELECT p.id, p.payment_date, p.entry_type, p.amount_paise, p.payment_method_note,
               p.reverses_payment_id, p.reversal_reason,
               orig.entry_type AS reversed_entry_type,
-              m.full_name AS member_name
+              m.full_name AS member_name,
+              ms.plan_name_snapshot,
+              ms.duration_days_snapshot
        FROM payment_records p
        JOIN members m ON m.gym_id = p.gym_id AND m.id = p.member_id
+       JOIN memberships ms ON ms.gym_id = p.gym_id AND ms.id = p.membership_id
        LEFT JOIN payment_records orig ON orig.gym_id = p.gym_id AND orig.id = p.reverses_payment_id
        WHERE p.gym_id = $1
          AND to_char(p.payment_date, 'YYYY-MM') = $2
@@ -129,21 +132,31 @@ export async function getMonthlyCollectionReport(gymId: string, yearMonth?: stri
     let netCollections = 0n;
     let openingBalances = 0n;
     let reversals = 0n;
+    const planTotals = new Map<string, { planName: string; durationDays: number; totalPaise: bigint }>();
 
     const entries = res.rows.map((r) => {
       const amt = BigInt(String(r.amount_paise));
+      const pName = String(r.plan_name_snapshot);
+      const pDays = Number(r.duration_days_snapshot);
       if (r.entry_type === 'manual_payment') {
         netCollections += amt;
+        const cur = planTotals.get(pName) ?? { planName: pName, durationDays: pDays, totalPaise: 0n };
+        cur.totalPaise += amt;
+        planTotals.set(pName, cur);
       } else if (r.entry_type === 'opening_balance') {
         openingBalances += amt;
       } else if (r.entry_type === 'reversal' && r.reversed_entry_type === 'manual_payment') {
         netCollections += amt;
         reversals += amt;
+        const cur = planTotals.get(pName) ?? { planName: pName, durationDays: pDays, totalPaise: 0n };
+        cur.totalPaise += amt;
+        planTotals.set(pName, cur);
       }
       return {
         id: String(r.id),
         payment_date: String(r.payment_date).slice(0, 10),
         member_name: String(r.member_name),
+        plan_name: pName,
         entry_type: String(r.entry_type),
         amount_paise: serializePaise(amt),
         payment_method_note: r.payment_method_note ? String(r.payment_method_note) : null,
@@ -151,11 +164,21 @@ export async function getMonthlyCollectionReport(gymId: string, yearMonth?: stri
       };
     });
 
+    const byPlan = [...planTotals.values()]
+      .filter((x) => x.totalPaise !== 0n)
+      .sort((a, b) => a.durationDays - b.durationDays)
+      .map((x) => ({
+        planName: x.planName,
+        durationDays: x.durationDays,
+        totalPaise: serializePaise(x.totalPaise),
+      }));
+
     return {
       month: targetMonth,
       netCollectionsPaise: serializePaise(netCollections),
       openingBalancesPaise: serializePaise(openingBalances),
       manualReversalsPaise: serializePaise(reversals),
+      byPlan,
       entries,
     };
   });
@@ -170,6 +193,7 @@ export async function getRenewalReport(gymId: string, opts: { fromDate?: string;
 
     const res = await client.query(
       `SELECT v.id, v.member_id, m.full_name AS member_name, v.plan_name_snapshot,
+              v.duration_days_snapshot,
               v.start_date, v.end_date, v.effective_status, v.renewal_type,
               v.deferred_fee_approved, v.deferred_fee_note, v.created_at,
               fo.amount_due_paise, fo.amount_paid_paise, fo.status AS fee_status
@@ -188,8 +212,10 @@ export async function getRenewalReport(gymId: string, opts: { fromDate?: string;
       toDate,
       renewals: res.rows.map((r) => ({
         id: String(r.id),
+        member_id: String(r.member_id),
         member_name: String(r.member_name),
         plan_name: String(r.plan_name_snapshot),
+        duration_days: Number(r.duration_days_snapshot),
         start_date: String(r.start_date).slice(0, 10),
         end_date: String(r.end_date).slice(0, 10),
         effective_status: String(r.effective_status),
