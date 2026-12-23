@@ -232,7 +232,7 @@ export default function MemberDetailPage() {
     setError(null);
     setStatus(null);
     setBusyAction(true);
-    const keyScope = `renew:${currentMembership.id}:${renewPlanId}`;
+    const keyScope = `renew:${currentMembership.id}:${renewPlanId}:${renewPaid.trim()}:${currentMembership.effective_status === 'expired' ? renewStartDate : ''}:${deferredApproved}:${deferredNote.trim()}`;
     try {
       const res = await fetch(`/api/v1/memberships/${currentMembership.id}/renew`, {
         method: 'POST',

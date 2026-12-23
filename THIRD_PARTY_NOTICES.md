@@ -4,7 +4,7 @@ This project uses open-source software verified from `package-lock.json` on 2026
 **No GPL, AGPL, SSPL, or BUSL packages are present.**
 
 ## Direct Runtime Dependencies
-- `next` (`15.5.31`) — MIT
+- `next` (`16.5.3`) — MIT
 - `react` (`19.3.1`), `react-dom` (`19.3.1`) — MIT
 - `pg` (`8.23.1`) — MIT
 - `zod` (v4) — MIT
@@ -14,7 +14,8 @@ This project uses open-source software verified from `package-lock.json` on 2026
 - `tailwindcss` (`4.3.5`), `@tailwindcss/postcss` (`4.3.5`), `postcss` (`8.5.35`) — MIT
 - `typescript` (`5.9.3`) — Apache-2.0
 - `tsx` (`4.23.16`) — MIT
-- `vitest` (`3.2.7`) — MIT
+- `vitest` (`5.1.2`) — MIT
+- `@playwright/test` — Apache-2.0
 - `@types/node`, `@types/pg`, `@types/react`, `@types/react-dom` — MIT
 
 ## Infrastructure

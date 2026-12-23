@@ -1,33 +1,35 @@
 # After Owner Setup — Resume Verification Prompt
 
-*Paste this prompt once Categories A–C of `docs/OWNER_FINAL_CHECKLIST.md` are complete:*
+*Paste this prompt after completing Steps 1–4 of `docs/OWNER_FINAL_CHECKLIST.md`:*
 
 ```text
-SMART GYM MANAGER V1.0 — LIVE VERIFICATION & ACCEPTANCE
+SMART GYM MANAGER V1.0 — POST-AUDIT LIVE VERIFICATION
 
-I have completed Categories A, B, and C of docs/OWNER_FINAL_CHECKLIST.md:
-- PostgreSQL 16 is installed locally.
-- `smart_gym_manager` and `smart_gym_manager_test` are created.
-- `.env` is configured with real local passwords (`INTEGRATION_ENABLED=false`).
-- Role passwords have been applied.
+I have installed PostgreSQL 16 locally, created
+`smart_gym_manager` and `smart_gym_manager_test`,
+configured `.env` and `.env.test` (`INTEGRATION_ENABLED=false`),
+bootstrapped roles with `npm run db:bootstrap`, and applied
+migrations 001–007 on both databases as `sgm_migrator`.
 
 Resume from the latest commit on `main`. Do NOT rebuild working modules.
 
 Execute in order:
 1. Run `npm run env:check` and confirm exit code 0.
-2. Run `npm run db:migrate` against both `smart_gym_manager` and `smart_gym_manager_test`.
-   Verify all 16 tables, `btree_gist`, `EXCLUDE` overlap guard, `FORCE RLS`,
-   `v_memberships_effective` (`security_invoker=true`), and `worker_*` functions.
-3. Run `npm run test:integration` using the restricted runtime roles and fix any
-   real SQL, grant, RLS, concurrency, fencing, or financial defects found.
-4. Run `npm run demo:seed -- --confirm-demo` against the dev DB, start `npm run dev`
-   and `npx tsx src/worker-main.ts`, execute browser E2E Scenarios 1–10 on mobile
-   (`360px`) and desktop viewports, and capture actual screenshots.
-5. Run the disposable `pg_dump` / `pg_restore` drill (Scenario 10) and verify
-   matching table counts, memberships, and payment totals.
-6. Re-run `npm run typecheck`, `npm run test:unit`, `npm run build`, and
-   `npm audit --omit=dev`.
-7. Update `docs/FINAL_COMPLETION_TRACKER.md`, `docs/FINAL_PRODUCT_COMPLETION_REPORT.md`,
-   and `docs/RELEASE_CHECKLIST.md` with actual evidence.
-8. Commit cleanly and STOP for final independent reviewer sign-off.
+2. Verify all 6 roles (`sgm_definer`, `sgm_migrator`, `sgm_app`, `sgm_auth`,
+   `sgm_worker`, `sgm_provision`) are `NOSUPERUSER NOBYPASSRLS`, and
+   `sgm_definer` is `NOLOGIN`. Confirm `schema_migrations` lists 001–007.
+3. Run `npm run test:integration` against `smart_gym_manager_test` and
+   verify ALL tests pass (including sgm_definer lookup/cleanup, D-7..D+5
+   worker replay, chained daily summary, snapshot protection, scheduler
+   08:00 IST gates, failed-login rate limiting, canonical idempotency,
+   concurrent identical retries, and archived-member consistency).
+4. Run `npm run test:e2e` across mobile-360, mobile-390, tablet-768,
+   and desktop-1280 viewports. Fix any selector/race/overflow issue.
+5. Run the disposable `pg_dump` / `pg_restore` drill from
+   `docs/BACKUP_AND_RESTORE.md` using operator-only privileged credentials
+   and verify restored counts, totals, login, and RLS isolation.
+6. Run `npm run typecheck`, `npm run test:unit`, `npm run build`,
+   `npm audit`, and `npm audit --omit=dev`.
+7. Update `docs/FINAL_RELEASE_QUALIFICATION.md` with actual evidence,
+   commit cleanly, and report status.
 ```

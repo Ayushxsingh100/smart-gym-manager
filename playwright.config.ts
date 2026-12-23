@@ -1,24 +1,34 @@
-import type { PlaywrightTestConfig } from '@playwright/test';
+import { defineConfig } from '@playwright/test';
 
 /**
- * Playwright E2E configuration (Fix 8).
- * Requires local PostgreSQL 16 + seeded/migrated test DB and running Next.js server
- * on E2E_BASE_URL (default http://localhost:3000).
- * Install Playwright dev dependency & Chromium browser separately when running E2E:
- *   npm install -D @playwright/test
- *   npx playwright install chromium
+ * Self-contained Playwright E2E configuration (Second Independent Audit — Section 7).
+ * Each browser project creates its OWN unique synthetic gym, owner, and single-use
+ * setup token against the disposable `_test` database loaded from `.env.test`.
+ * Never reuses consumed setup tokens across projects.
  */
-const config = {
+export default defineConfig({
   testDir: './tests/e2e',
-  timeout: 60_000,
+  timeout: 90_000,
+  fullyParallel: false,
+  workers: 1,
+  retries: 0,
   use: {
-    baseURL: process.env.E2E_BASE_URL ?? 'http://localhost:3000',
-    viewport: { width: 390, height: 844 },
+    baseURL: process.env.E2E_BASE_URL ?? 'http://localhost:3100',
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
   },
   projects: [
     { name: 'mobile-360', use: { viewport: { width: 360, height: 800 } } },
+    { name: 'mobile-390', use: { viewport: { width: 390, height: 844 } } },
+    { name: 'tablet-768', use: { viewport: { width: 768, height: 1024 } } },
     { name: 'desktop-1280', use: { viewport: { width: 1280, height: 720 } } },
   ],
-} satisfies PlaywrightTestConfig;
-
-export default config;
+  webServer: process.env.E2E_SKIP_WEBSERVER === 'true'
+    ? undefined
+    : {
+        command: 'npx next dev -p 3100',
+        url: 'http://localhost:3100/api/v1/health',
+        timeout: 120_000,
+        reuseExistingServer: false,
+      },
+});

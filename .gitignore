@@ -9,6 +9,8 @@ coverage/
 *.log
 tsconfig.tsbuildinfo
 release-archive/
+test-results/
+playwright-report/
 *.dump
 *.sql.gz
 *.age

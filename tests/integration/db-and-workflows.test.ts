@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addDays } from '@/lib/dates';
 import { assertSafeTestDatabaseUrl, loadEnvFile } from '@/lib/env';
 import { closeAllPools, getPool, withTenantTx } from '@/lib/db';
-import { generateUuid } from '@/modules/auth/tokens';
+import { generateOpaqueToken, generateUuid, hashToken } from '@/modules/auth/tokens';
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
@@ -11,10 +11,10 @@ import {
 import { createPlan } from '@/modules/plans/service';
 import { commitMemberCsvImport, listMembers, registerMemberWithPlan } from '@/modules/members/service';
 import { ConflictError, recordManualPayment, renewMembership, reversePayment } from '@/modules/fees/service';
-import { claimNextJob, executeClaimedJob } from '@/automation/worker';
+import { claimNextJob, enqueueMissingDailyJobs, executeClaimedJob } from '@/automation/worker';
 import { getLiveDashboard, getMonthlyCollectionReport } from '@/modules/reports/service';
 
-// Load isolated .env.test explicitly so integration tests never hit dev/prod by default (Fix 4)
+// Load isolated .env.test explicitly so integration tests never hit dev/prod
 loadEnvFile(['.env.test']);
 
 const hasDb = Boolean(
@@ -31,18 +31,21 @@ if (hasDb) {
   assertSafeTestDatabaseUrl(process.env.DATABASE_URL_WORKER, 'DATABASE_URL_WORKER');
 }
 
-describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, idempotency, automation)', () => {
+describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue, idempotency, reporting)', () => {
   const gymA = generateUuid();
   const gymB = generateUuid();
   const userA = generateUuid();
   const userB = generateUuid();
+  const emailA = `a-${gymA}@test.local`;
+  const emailB = `b-${gymB}@test.local`;
+  const setupTokenA = generateOpaqueToken();
 
   beforeAll(async () => {
     const prov = await getPool('provision').connect();
     try {
-      for (const [gid, uid, gname, uname, email] of [
-        [gymA, userA, 'Gym A', 'Owner A', `a-${gymA}@test.local`],
-        [gymB, userB, 'Gym B', 'Owner B', `b-${gymB}@test.local`],
+      for (const [gid, uid, gname, uname, email, withToken] of [
+        [gymA, userA, 'Gym A', 'Owner A', emailA, true],
+        [gymB, userB, 'Gym B', 'Owner B', emailB, false],
       ] as const) {
         await prov.query('BEGIN');
         await prov.query("SELECT set_config('app.current_gym_id', $1, true)", [gid]);
@@ -51,6 +54,13 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
           "INSERT INTO users (id, gym_id, email, full_name, role) VALUES ($1, $2, $3, $4, 'owner')",
           [uid, gid, email, uname]
         );
+        if (withToken) {
+          await prov.query(
+            `INSERT INTO password_action_tokens (id, gym_id, user_id, purpose, token_hash, expires_at)
+             VALUES ($1, $2, $3, 'initial_setup', $4, NOW() + INTERVAL '1 hour')`,
+            [generateUuid(), gid, uid, hashToken(setupTokenA)]
+          );
+        }
         await prov.query('COMMIT');
       }
     } finally {
@@ -60,6 +70,63 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
 
   afterAll(async () => {
     await closeAllPools();
+  });
+
+  // Section 3 regression: verify all 5 SECURITY DEFINER functions under NOBYPASSRLS runtime roles
+  it('allows NOBYPASSRLS runtime roles to use narrow sgm_definer lookup & cleanup functions', async () => {
+    const authPool = getPool('auth');
+    const workerPool = getPool('worker');
+
+    // Runtime roles must strictly stay NOSUPERUSER NOBYPASSRLS
+    const roleCheck = await workerPool.query(
+      `SELECT rolname, rolsuper, rolbypassrls
+       FROM pg_catalog.pg_roles
+       WHERE rolname IN ('sgm_app', 'sgm_auth', 'sgm_worker', 'sgm_provision', 'sgm_definer')`
+    );
+    for (const r of roleCheck.rows) {
+      expect(r.rolsuper).toBe(false);
+      expect(r.rolbypassrls).toBe(false);
+    }
+
+    // auth_lookup_user_by_email finds Gym A owner
+    const userRes = await authPool.query('SELECT id, gym_id FROM public.auth_lookup_user_by_email($1)', [emailA]);
+    expect(userRes.rowCount).toBe(1);
+    expect(String(userRes.rows[0]!.id)).toBe(userA);
+
+    // auth_lookup_action_token finds valid single-use setup token
+    const tokRes = await authPool.query(
+      'SELECT user_id, gym_id FROM public.auth_lookup_action_token($1, $2)',
+      [hashToken(setupTokenA), 'initial_setup']
+    );
+    expect(tokRes.rowCount).toBe(1);
+    expect(String(tokRes.rows[0]!.user_id)).toBe(userA);
+
+    // auth_lookup_session finds active session and skips expired/revoked
+    const activeToken = generateOpaqueToken();
+    const expiredToken = generateOpaqueToken();
+    await withTenantTx('app', gymA, async (c) => {
+      await c.query(
+        "INSERT INTO sessions (id, gym_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '1 hour')",
+        [generateUuid(), gymA, userA, hashToken(activeToken)]
+      );
+      await c.query(
+        "INSERT INTO sessions (id, gym_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4, NOW() - INTERVAL '1 hour')",
+        [generateUuid(), gymA, userA, hashToken(expiredToken)]
+      );
+    });
+    expect((await authPool.query('SELECT session_id FROM public.auth_lookup_session($1)', [hashToken(activeToken)])).rowCount).toBe(1);
+    expect((await authPool.query('SELECT session_id FROM public.auth_lookup_session($1)', [hashToken(expiredToken)])).rowCount).toBe(0);
+
+    // worker_list_gyms_for_scheduling sees provisioned gyms
+    const gymsRes = await workerPool.query('SELECT id FROM public.worker_list_gyms_for_scheduling()');
+    const gymIds = gymsRes.rows.map((g) => String(g.id));
+    expect(gymIds).toContain(gymA);
+    expect(gymIds).toContain(gymB);
+
+    // worker_cleanup_expired_sessions deletes ONLY expired sessions (leaves active intact!)
+    const cleaned = await workerPool.query('SELECT public.worker_cleanup_expired_sessions() AS cnt');
+    expect(Number(cleaned.rows[0]!.cnt)).toBeGreaterThanOrEqual(1);
+    expect((await authPool.query('SELECT session_id FROM public.auth_lookup_session($1)', [hashToken(activeToken)])).rowCount).toBe(1);
   });
 
   it('enforces default-deny RLS when app.current_gym_id is unset', async () => {
@@ -88,18 +155,15 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
     expect((await listMembers(gymB)).map((m) => m.full_name)).toEqual(['Bob']);
   });
 
-  // Fix 2 regression: PostgreSQL timestamptz typing on recordFailedLoginAttempt
   it('tracks failed login attempts, rate-limits at threshold, and recovers cleanly', async () => {
     const key = `email:ratelimit-${generateUuid()}@test.local`;
     await clearLoginRateLimit(key);
 
     for (let i = 1; i <= 9; i += 1) {
       await recordFailedLoginAttempt(key);
-      const check = await checkLoginRateLimit(key);
-      expect(check.allowed).toBe(true);
+      expect((await checkLoginRateLimit(key)).allowed).toBe(true);
     }
 
-    // 10th failure triggers blocked_until (must NOT throw text/timestamptz error)
     await recordFailedLoginAttempt(key);
     const blocked = await checkLoginRateLimit(key);
     expect(blocked.allowed).toBe(false);
@@ -109,8 +173,7 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
     expect((await checkLoginRateLimit(key)).allowed).toBe(true);
   });
 
-  // Fix 5 regression: concurrent payments, idempotency payload match, reversals
-  it('handles concurrent payments, idempotency mismatch rejection, and reversals', async () => {
+  it('handles concurrent payments, canonical idempotency, concurrent identical retries, and reversals', async () => {
     const plan = await createPlan(gymA, userA, { name: 'Quarter A', durationDays: 90, priceRupees: '1500' });
     const reg = await registerMemberWithPlan(gymA, userA, {
       fullName: 'Charlie',
@@ -119,29 +182,42 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
       startDate: '2026-12-21',
     });
 
-    const key = `idem-${generateUuid()}`;
-    const p1 = await recordManualPayment(gymA, userA, {
-      feeId: reg.feeId,
-      amountRupees: '500',
-      paymentDate: '2026-12-21',
-      idempotencyKey: key,
-    });
-    const p1Replay = await recordManualPayment(gymA, userA, {
-      feeId: reg.feeId,
-      amountRupees: '500',
-      paymentDate: '2026-12-21',
-      idempotencyKey: key,
-    });
-    expect(p1Replay.replayed).toBe(true);
-    expect(p1Replay.paymentId).toBe(p1.paymentId);
+    // Concurrent IDENTICAL idempotency keys must succeed without duplicating
+    const sharedKey = `same-${generateUuid()}`;
+    const [rA, rB] = await Promise.all([
+      recordManualPayment(gymA, userA, {
+        feeId: reg.feeId,
+        amountRupees: '500',
+        paymentDate: '2026-12-21',
+        idempotencyKey: sharedKey,
+      }),
+      recordManualPayment(gymA, userA, {
+        feeId: reg.feeId,
+        amountRupees: '500.00',
+        paymentDate: '2026-12-21',
+        idempotencyKey: sharedKey,
+      }),
+    ]);
+    expect(rA.paymentId).toBe(rB.paymentId);
+    expect([rA.replayed, rB.replayed]).toContain(false);
+    expect([rA.replayed, rB.replayed]).toContain(true);
 
-    // Same key with DIFFERENT amount must throw ConflictError
+    // Same key with DIFFERENT material field must throw ConflictError
     await expect(
       recordManualPayment(gymA, userA, {
         feeId: reg.feeId,
         amountRupees: '700',
         paymentDate: '2026-12-21',
-        idempotencyKey: key,
+        idempotencyKey: sharedKey,
+      })
+    ).rejects.toBeInstanceOf(ConflictError);
+    await expect(
+      recordManualPayment(gymA, userA, {
+        feeId: reg.feeId,
+        amountRupees: '500',
+        paymentDate: '2026-12-21',
+        paymentMethodNote: 'different_method',
+        idempotencyKey: sharedKey,
       })
     ).rejects.toBeInstanceOf(ConflictError);
 
@@ -163,18 +239,26 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
     expect(results.filter((r) => r.status === 'fulfilled').length).toBe(1);
     expect(results.filter((r) => r.status === 'rejected').length).toBe(1);
 
-    // Reversal + double-reversal rejection + mismatched reversal idempotency
+    // Reversal + exact replay + mismatched reversal rejection + double reversal rejection
     const revKey = `rev-${generateUuid()}`;
     const rev = await reversePayment(gymA, userA, {
-      paymentId: p1.paymentId,
+      paymentId: rA.paymentId,
       reason: 'Entered wrong amount',
       idempotencyKey: revKey,
     });
     expect(rev.reversalAmountPaise).toBe('-50000');
 
+    const revReplay = await reversePayment(gymA, userA, {
+      paymentId: rA.paymentId,
+      reason: 'Entered wrong amount',
+      idempotencyKey: revKey,
+    });
+    expect(revReplay.replayed).toBe(true);
+    expect(revReplay.reversalId).toBe(rev.reversalId);
+
     await expect(
       reversePayment(gymA, userA, {
-        paymentId: p1.paymentId,
+        paymentId: rA.paymentId,
         reason: 'Different reason',
         idempotencyKey: revKey,
       })
@@ -182,15 +266,15 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
 
     await expect(
       reversePayment(gymA, userA, {
-        paymentId: p1.paymentId,
+        paymentId: rA.paymentId,
         reason: 'Second attempt',
         idempotencyKey: `rev2-${generateUuid()}`,
       })
     ).rejects.toBeInstanceOf(ConflictError);
   });
 
-  // Fix 1 regression: sgm_worker INSERT follow_up_tasks + D-7/D-2/D0/D+3/D+5 + chained WF-4
-  it('runs expiry_monitoring for D-7, D-2, D0, D+3, D+5 without permission error and chains daily summary', async () => {
+  // Section 4 regression: deterministic job claiming, replay without duplicate reminders, scheduler hours, fencing
+  it('runs expiry_monitoring deterministically for D-7..D+5, replays without duplicates, and chains daily summary', async () => {
     const bizDate = '2027-03-15';
     const gymAuto = generateUuid();
     const userAuto = generateUuid();
@@ -219,42 +303,43 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
 
     const createdMemberships: Record<string, string> = {};
     for (const m of milestones) {
-      const startDate = addDays(m.endDate, -29);
       const reg = await registerMemberWithPlan(gymAuto, userAuto, {
         fullName: m.name,
         phone: m.phone,
         planId: plan.id,
-        startDate,
+        startDate: addDays(m.endDate, -29),
       });
       createdMemberships[m.expected] = reg.membershipId;
     }
 
     const worker = getPool('worker');
-    const runExpiry = async (suffix: string) => {
+    const runExpiryById = async (suffix: string) => {
       const jobId = generateUuid();
       await worker.query(
         `INSERT INTO background_jobs (id, gym_id, job_type, business_date, idempotency_key, status)
          VALUES ($1, $2, 'expiry_monitoring', $3, $4, 'queued')`,
         [jobId, gymAuto, bizDate, `exp-${suffix}-${jobId}`]
       );
-      const claimed = await claimNextJob('test-worker');
+      // Deterministically claim the exact job we inserted (never accidentally claim a chained summary!)
+      const claimed = await claimNextJob('test-worker', { id: jobId, gymId: gymAuto, jobType: 'expiry_monitoring' });
       expect(claimed).not.toBeNull();
+      expect(claimed!.id).toBe(jobId);
+      expect(claimed!.job_type).toBe('expiry_monitoring');
       await executeClaimedJob(claimed!, 'test-worker', new Date(`${bizDate}T02:30:00Z`));
       const statusRes = await worker.query('SELECT status, last_error FROM background_jobs WHERE id = $1', [jobId]);
       expect(statusRes.rows[0]!.last_error).toBeNull();
       expect(statusRes.rows[0]!.status).toBe('succeeded');
     };
 
-    await runExpiry('first');
-    // Assert all 5 follow-up rows exist with exact milestones and channels
-    const tasks = await withTenantTx('app', gymAuto, async (c) => {
-      return (
+    await runExpiryById('first');
+    const tasks = await withTenantTx('app', gymAuto, async (c) =>
+      (
         await c.query(
           'SELECT membership_id, milestone, channel FROM follow_up_tasks WHERE gym_id = $1 ORDER BY milestone',
           [gymAuto]
         )
-      ).rows;
-    });
+      ).rows
+    );
     expect(tasks.length).toBe(5);
     for (const m of milestones) {
       const found = tasks.find((t) => String(t.membership_id) === createdMemberships[m.expected]);
@@ -263,50 +348,56 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
       expect(found!.channel).toBe(m.channel);
     }
 
-    // Duplicate run creates NO duplicate follow-up tasks
-    await runExpiry('dup');
-    const countAfterDup = await withTenantTx('app', gymAuto, async (c) => {
-      return Number((await c.query('SELECT COUNT(*) AS cnt FROM follow_up_tasks WHERE gym_id = $1', [gymAuto])).rows[0]!.cnt);
-    });
+    // Replay expiry monitoring and assert zero duplicate reminders
+    await runExpiryById('replay');
+    const countAfterDup = await withTenantTx('app', gymAuto, async (c) =>
+      Number((await c.query('SELECT COUNT(*) AS cnt FROM follow_up_tasks WHERE gym_id = $1', [gymAuto])).rows[0]!.cnt)
+    );
     expect(countAfterDup).toBe(5);
 
-    // Execute chained daily_business_summary job and assert it SUCCEEDS
+    // Deterministically claim and verify the chained daily_business_summary job
     const summaryJobRes = await worker.query(
       "SELECT id FROM background_jobs WHERE gym_id = $1 AND job_type = 'daily_business_summary' AND business_date = $2",
       [gymAuto, bizDate]
     );
     expect(summaryJobRes.rowCount).toBe(1);
-    const claimedSummary = await claimNextJob('test-worker');
+    const summaryJobId = String(summaryJobRes.rows[0]!.id);
+    const claimedSummary = await claimNextJob('test-worker', {
+      id: summaryJobId,
+      gymId: gymAuto,
+      jobType: 'daily_business_summary',
+    });
     expect(claimedSummary).not.toBeNull();
+    expect(claimedSummary!.id).toBe(summaryJobId);
     expect(claimedSummary!.job_type).toBe('daily_business_summary');
     await executeClaimedJob(claimedSummary!, 'test-worker', new Date(`${bizDate}T02:30:00Z`));
 
-    const sumStatus = await worker.query('SELECT status, last_error FROM background_jobs WHERE id = $1', [
-      summaryJobRes.rows[0]!.id,
-    ]);
+    const sumStatus = await worker.query('SELECT status, last_error FROM background_jobs WHERE id = $1', [summaryJobId]);
     expect(sumStatus.rows[0]!.last_error).toBeNull();
     expect(sumStatus.rows[0]!.status).toBe('succeeded');
+
+    // Genuine scheduled_snapshot must NOT be overwritten by a later delayed_catchup run
+    await executeClaimedJob(
+      { ...claimedSummary!, lease_token: generateUuid(), fence_token: String(Number(claimedSummary!.fence_token) + 1) },
+      'stale-worker',
+      new Date(`${bizDate}T10:00:00Z`)
+    );
+    const snap = await withTenantTx('app', gymAuto, async (c) =>
+      (await c.query('SELECT capture_mode FROM daily_business_summaries WHERE gym_id = $1 AND report_date = $2', [gymAuto, bizDate])).rows[0]
+    );
+    expect(snap!.capture_mode).toBe('scheduled_snapshot');
+
+    // Scheduler hour checks: before 08:00 IST (02:29 UTC) enqueues 0; at 08:00 IST (02:30 UTC) enqueues
+    const before08 = await enqueueMissingDailyJobs(new Date('2027-04-01T02:29:00Z'));
+    expect(before08).toBe(0);
+    const at08 = await enqueueMissingDailyJobs(new Date('2027-04-01T02:30:00Z'));
+    expect(at08).toBeGreaterThanOrEqual(1);
+    const repeatTick = await enqueueMissingDailyJobs(new Date('2027-04-01T03:00:00Z'));
+    expect(repeatTick).toBe(0);
   });
 
-  // Fix 6 regression: archived member consistency
-  it('excludes archived members from dashboard active/expiring/expired/follow-up counts', async () => {
-    const plan = await createPlan(gymA, userA, { name: 'Archive Test', durationDays: 30, priceRupees: '1000' });
-    const reg = await registerMemberWithPlan(gymA, userA, {
-      fullName: 'Archived Person',
-      phone: '9876500099',
-      planId: plan.id,
-      startDate: '2026-12-21',
-    });
-    const before = await getLiveDashboard(gymA);
-    await withTenantTx('app', gymA, async (c) => {
-      await c.query('UPDATE members SET is_archived = TRUE WHERE gym_id = $1 AND id = $2', [gymA, reg.memberId]);
-    });
-    const after = await getLiveDashboard(gymA);
-    expect(after.totalMembers).toBe(before.totalMembers - 1);
-    expect(after.activeMembers).toBe(before.activeMembers - 1);
-  });
-
-  it('preserves early renewal as scheduled, validates renewal idempotency payload, and blocks stacking', async () => {
+  // Section 5 regression: complete canonical renewal idempotency matching
+  it('enforces canonical renewal idempotency across ALL material fields', async () => {
     const plan = await createPlan(gymA, userA, { name: 'Early Test', durationDays: 30, priceRupees: '1000' });
     const otherPlan = await createPlan(gymA, userA, { name: 'Early Other', durationDays: 60, priceRupees: '2000' });
     const reg = await registerMemberWithPlan(gymA, userA, {
@@ -322,25 +413,51 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
       planId: plan.id,
       renewalIdempotencyKey: renewKey,
       paymentRupees: '1000',
+      paymentMethodNote: 'cash',
     });
     expect(r1.startDate).toBe('2027-01-20');
     expect(r1.status).toBe('scheduled');
 
+    // Equivalent monetary representation ("1000.00") MUST replay cleanly
     const rReplay = await renewMembership(gymA, userA, {
       membershipId: reg.membershipId,
       planId: plan.id,
       renewalIdempotencyKey: renewKey,
-      paymentRupees: '1000',
+      paymentRupees: '1000.00',
+      paymentMethodNote: 'cash',
     });
     expect(rReplay.replayed).toBe(true);
+    expect(rReplay.membershipId).toBe(r1.membershipId);
 
-    // Same key with DIFFERENT plan must throw ConflictError
+    // Changing ANY material field MUST throw ConflictError (HTTP 409)
     await expect(
       renewMembership(gymA, userA, {
         membershipId: reg.membershipId,
         planId: otherPlan.id,
         renewalIdempotencyKey: renewKey,
         paymentRupees: '2000',
+        paymentMethodNote: 'cash',
+      })
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    await expect(
+      renewMembership(gymA, userA, {
+        membershipId: reg.membershipId,
+        planId: plan.id,
+        renewalIdempotencyKey: renewKey,
+        paymentRupees: '500',
+        deferredFeeApproved: true,
+        deferredFeeNote: 'Changed to deferred',
+      })
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    await expect(
+      renewMembership(gymA, userA, {
+        membershipId: reg.membershipId,
+        planId: plan.id,
+        renewalIdempotencyKey: renewKey,
+        paymentRupees: '1000',
+        paymentMethodNote: 'upi_external',
       })
     ).rejects.toBeInstanceOf(ConflictError);
 
@@ -353,6 +470,23 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, auth rate-limit, ide
         paymentRupees: '1000',
       })
     ).rejects.toThrow();
+  });
+
+  it('excludes archived members from dashboard active/expiring/expired/follow-up counts', async () => {
+    const plan = await createPlan(gymA, userA, { name: 'Archive Test', durationDays: 30, priceRupees: '1000' });
+    const reg = await registerMemberWithPlan(gymA, userA, {
+      fullName: 'Archived Person',
+      phone: '9876500099',
+      planId: plan.id,
+      startDate: '2026-12-21',
+    });
+    const before = await getLiveDashboard(gymA);
+    await withTenantTx('app', gymA, async (c) => {
+      await c.query('UPDATE members SET is_archived = TRUE WHERE gym_id = $1 AND id = $2', [gymA, reg.memberId]);
+    });
+    const after = await getLiveDashboard(gymA);
+    expect(after.totalMembers).toBe(before.totalMembers - 1);
+    expect(after.activeMembers).toBe(before.activeMembers - 1);
   });
 
   it('excludes CSV opening balances from new daily/monthly collections', async () => {

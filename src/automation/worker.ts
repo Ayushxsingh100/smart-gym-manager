@@ -92,14 +92,38 @@ export async function enqueueMissingDailyJobs(nowInstant: Date = new Date()): Pr
 }
 
 /** Claims a single job with a fresh lease_token UUID and monotonic fence_token. */
-export async function claimNextJob(workerId: string): Promise<ClaimedJob | null> {
+export async function claimNextJob(
+  workerId: string,
+  filter?: { id?: string; gymId?: string; jobType?: ClaimedJob['job_type'] }
+): Promise<ClaimedJob | null> {
   const leaseToken = generateUuid();
+  const params: unknown[] = [workerId, leaseToken];
+  const extraClauses: string[] = [];
+
+  if (filter?.id) {
+    params.push(filter.id);
+    extraClauses.push(`id = $${params.length}`);
+  }
+  if (filter?.gymId) {
+    params.push(filter.gymId);
+    extraClauses.push(`gym_id = $${params.length}`);
+  }
+  if (filter?.jobType) {
+    params.push(filter.jobType);
+    extraClauses.push(`job_type = $${params.length}`);
+  }
+
+  const filterSql = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
+
   const res = await getPool('worker').query(
     `WITH next_job AS (
        SELECT id
        FROM background_jobs
-       WHERE (status IN ('queued', 'retry_scheduled') AND run_after <= NOW())
-          OR (status = 'running' AND locked_until < NOW())
+       WHERE (
+         (status IN ('queued', 'retry_scheduled') AND run_after <= NOW())
+         OR (status = 'running' AND locked_until < NOW())
+       )
+       ${filterSql}
        ORDER BY run_after ASC, created_at ASC
        LIMIT 1
        FOR UPDATE SKIP LOCKED
@@ -116,7 +140,7 @@ export async function claimNextJob(workerId: string): Promise<ClaimedJob | null>
      WHERE j.id = next_job.id
      RETURNING j.id, j.gym_id, j.job_type, j.business_date, j.payload,
                j.attempts, j.max_attempts, j.lease_token, j.fence_token`,
-    [workerId, leaseToken]
+    params
   );
 
   const row = res.rows[0];
