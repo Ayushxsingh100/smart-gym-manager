@@ -55,6 +55,69 @@ async function provisionUniqueOwner(label: string) {
   return { gymId, userId, email, password, setupUrl: `/setup-password?token=${rawToken}` };
 }
 
+async function withAppClient<T>(gymId: string, fn: (c: import('pg').PoolClient) => Promise<T>): Promise<T> {
+  const appUrl = process.env.DATABASE_URL_APP;
+  if (!appUrl) {
+    throw new Error('E2E blocked: DATABASE_URL_APP missing in .env.test.');
+  }
+  assertSafeTestDatabaseUrl(appUrl, 'DATABASE_URL_APP');
+  const pool = new Pool({ connectionString: appUrl, max: 1 });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.current_gym_id', $1, true)", [gymId]);
+    const res = await fn(client);
+    await client.query('COMMIT');
+    return res;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
+async function seedOtherGymMember(gymId: string, phoneSuffix: string) {
+  const memberId = generateUuid();
+  const originalName = `Other Gym Member ${phoneSuffix}`;
+  const phone = `+9196${phoneSuffix}`;
+  await withAppClient(gymId, async (client) => {
+    await client.query(
+      `INSERT INTO members (id, gym_id, full_name, phone_e164, phone_display)
+       VALUES ($1, $2, $3, $4, $4)`,
+      [memberId, gymId, originalName, phone]
+    );
+  });
+  return { memberId, originalName };
+}
+
+async function seedFollowUpTask(gymId: string, memberId: string, todayIst: string) {
+  const followUpId = generateUuid();
+  await withAppClient(gymId, async (client) => {
+    const mRes = await client.query(
+      'SELECT id FROM memberships WHERE gym_id = $1 AND member_id = $2 ORDER BY start_date DESC LIMIT 1',
+      [gymId, memberId]
+    );
+    const membershipId = String(mRes.rows[0]!.id);
+    await client.query(
+      `INSERT INTO follow_up_tasks (
+         id, gym_id, membership_id, member_id, milestone, channel,
+         scheduled_for_date, is_catchup, status, message_text
+       ) VALUES ($1, $2, $3, $4, 'D-2', 'whatsapp_manual', $5, FALSE, 'pending', $6)`,
+      [
+        followUpId,
+        gymId,
+        membershipId,
+        memberId,
+        todayIst,
+        'Namaste! Your gym membership expires in 2 days. Please reply to renew.',
+      ]
+    );
+  });
+  return followUpId;
+}
+
 async function issueResetToken(gymId: string, userId: string): Promise<string> {
   const rawToken = generateOpaqueToken();
   await withProvClient(gymId, async (client) => {
@@ -74,11 +137,13 @@ async function assertNoHorizontalOverflow(page: import('@playwright/test').Page,
   expect(hasOverflow, `Horizontal overflow detected on ${label}`).toBe(false);
 }
 
-test('full V1 owner workflow, reversal, archive, search, reset/revocation, CSV download, and cross-tenant isolation', async ({
+test('full V1 owner workflow, reversal, archive, search, WhatsApp follow-up, reset/revocation, logout, CSV download, and cross-tenant isolation', async ({
   page,
 }, testInfo) => {
   const owner = await provisionUniqueOwner(testInfo.project.name);
   const otherGym = await provisionUniqueOwner(`${testInfo.project.name}-other`);
+  const otherPhoneSuffix = String(Math.floor(10000000 + Math.random() * 89999999));
+  const otherMember = await seedOtherGymMember(otherGym.gymId, otherPhoneSuffix);
 
   // A. Fresh single-use setup password
   await page.goto(owner.setupUrl);
@@ -100,9 +165,23 @@ test('full V1 owner workflow, reversal, archive, search, reset/revocation, CSV d
   await expect(page.getByText('Total Members')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'dashboard');
 
-  // Cross-tenant rejection check: requesting another gym's user/member ID returns 404
-  const crossRes = await page.request.get(`/api/v1/members/${otherGym.userId}`);
-  expect(crossRes.status()).toBe(404);
+  // Cross-tenant rejection check: actual MEMBER belonging to another gym rejects GET and PATCH
+  const appOrigin = new URL(page.url()).origin;
+  const crossGet = await page.request.get(`/api/v1/members/${otherMember.memberId}`);
+  expect(crossGet.status()).toBe(404);
+  const crossPatch = await page.request.patch(`/api/v1/members/${otherMember.memberId}`, {
+    headers: { origin: appOrigin, 'content-type': 'application/json' },
+    data: { fullName: 'Tampered Cross Tenant' },
+  });
+  expect(crossPatch.status()).toBe(404);
+  const intactName = await withAppClient(otherGym.gymId, async (client) => {
+    const r = await client.query('SELECT full_name FROM members WHERE gym_id = $1 AND id = $2', [
+      otherGym.gymId,
+      otherMember.memberId,
+    ]);
+    return String(r.rows[0]!.full_name);
+  });
+  expect(intactName).toBe(otherMember.originalName);
 
   // C. Gym configuration
   await page.getByRole('link', { name: 'Settings' }).click();
@@ -176,18 +255,37 @@ test('full V1 owner workflow, reversal, archive, search, reset/revocation, CSV d
   await expect(page.getByText('Upcoming Scheduled Membership')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'member-detail');
 
+  // Seed a pending manual WhatsApp follow-up task for Rahul E2E BEFORE archiving
+  await seedFollowUpTask(owner.gymId, rahulMemberId, todayIst);
+
+  // K. WhatsApp follow-up click-to-chat (intercept window.open; never send real message) & outcome
+  await page.getByRole('link', { name: 'Follow-ups' }).click();
+  await expect(page).toHaveURL(/\/follow-ups/);
+  await expect(page.getByText('Rahul E2E')).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __openedWaUrl?: string }).__openedWaUrl = '';
+    window.open = (url?: string | URL) => {
+      (window as unknown as { __openedWaUrl?: string }).__openedWaUrl = String(url ?? '');
+      return null;
+    };
+  });
+  await page.getByRole('button', { name: 'Open WhatsApp' }).first().click();
+  await expect(page.getByText(/Remember to press Send manually/i)).toBeVisible();
+  const waUrl = await page.evaluate(() => (window as unknown as { __openedWaUrl?: string }).__openedWaUrl ?? '');
+  expect(waUrl).toMatch(/^https:\/\/wa\.me\/91\d{10}\?text=/);
+  await page.locator('select').nth(1).selectOption('will_renew');
+  await page.getByRole('button', { name: 'Save Outcome' }).first().click();
+  await expect(page.getByText(/Saved outcome "will_renew"/i)).toBeVisible();
+  await assertNoHorizontalOverflow(page, 'follow-ups');
+
   // Archive member via API (authenticated session) & confirm removed from active list
   const archRes = await page.request.patch(`/api/v1/members/${rahulMemberId}`, {
-    headers: { origin: new URL(page.url()).origin, 'content-type': 'application/json' },
+    headers: { origin: appOrigin, 'content-type': 'application/json' },
     data: { isArchived: true },
   });
   expect(archRes.ok()).toBe(true);
 
-  // K–M. Follow-ups, Reports & CSV download validation
-  await page.getByRole('link', { name: 'Follow-ups' }).click();
-  await expect(page).toHaveURL(/\/follow-ups/);
-  await assertNoHorizontalOverflow(page, 'follow-ups');
-
+  // L–M. Reports & CSV download validation
   await page.getByRole('link', { name: 'Reports' }).click();
   await expect(page).toHaveURL(/\/reports/);
   await assertNoHorizontalOverflow(page, 'reports');
@@ -210,4 +308,18 @@ test('full V1 owner workflow, reversal, archive, search, reset/revocation, CSV d
   // Existing session must now be unauthorized
   const meAfterReset = await page.request.get('/api/v1/auth/me');
   expect(meAfterReset.status()).toBe(401);
+
+  // R. Log in with new password, then explicit logout invalidates session and protects /dashboard
+  await page.goto('/login');
+  await page.fill('#email', owner.email);
+  await page.fill('#password', newPassword);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(/\/dashboard/);
+
+  await page.getByRole('button', { name: 'Log out' }).click();
+  await expect(page).toHaveURL(/\/login/);
+  const meAfterLogout = await page.request.get('/api/v1/auth/me');
+  expect(meAfterLogout.status()).toBe(401);
+  await page.goto('/dashboard');
+  await expect(page).toHaveURL(/\/login/);
 });

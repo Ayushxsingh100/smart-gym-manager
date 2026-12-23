@@ -7,7 +7,7 @@
 1. **Install PostgreSQL 16** (Admin PowerShell): `winget install --id PostgreSQL.PostgreSQL.16 --source winget`
 2. **Create isolated DBs:** `smart_gym_manager` and `smart_gym_manager_test`.
 3. **Configure `.env` & `.env.test`** from `.env.example` / `.env.test.example` (keep `INTEGRATION_ENABLED=false`).
-4. **Run bootstrap → migrate → finalize** on both dev & test DBs (`docs/DATABASE_BOOTSTRAP.md`):
+4. **Run bootstrap → migrate (`001`–`008`) → finalize** on both dev & test DBs (`docs/DATABASE_BOOTSTRAP.md`):
    ```powershell
    npm run db:bootstrap
    npm run db:migrate
@@ -21,7 +21,8 @@
    npx playwright install chromium
    npm run test:e2e
    ```
-6. **Run disposable backup & restore drill:** `docs/BACKUP_AND_RESTORE.md`.
+   *(Note: `npm run test:e2e` loads `.env.test` before starting Next.js and supplies `DATABASE_URL_APP`, `DATABASE_URL_AUTH`, and `DATABASE_URL_PROVISION` strictly server-side while blanking `ADMIN`, `MIGRATOR`, and `WORKER`.)*
+6. **Run full-fidelity disposable backup & restore drill** (do **not** use `--no-owner --no-privileges`): `docs/BACKUP_AND_RESTORE.md`.
 7. **Start locally:** `npm run dev` and (second terminal) `npx tsx src/worker-main.ts`.
 
 ## Separate Commercial Qualification

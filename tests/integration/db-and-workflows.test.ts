@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { NextRequest } from 'next/server';
 import { addDays } from '@/lib/dates';
 import { assertSafeTestDatabaseUrl, loadEnvFile } from '@/lib/env';
 import { closeAllPools, getPool, withTenantTx } from '@/lib/db';
+import { hashPassword, verifyPassword } from '@/modules/auth/password';
 import { generateOpaqueToken, generateUuid, hashToken } from '@/modules/auth/tokens';
+import { POST as resetPasswordPost } from '@/app/api/v1/auth/reset-password/route';
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
@@ -621,4 +624,110 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue,
       })
     ).rejects.toThrow();
   });
+
+  // Final Targeted Remediation Task 1: migration 008 least-privilege password reset & session isolation
+  it('resets password with minimal sgm_provision privileges, revokes only that user sessions, rejects replay', async () => {
+    const provPool = getPool('provision');
+    const authPool = getPool('auth');
+
+    // Verify column-level SELECT grants on public.sessions for sgm_provision (no token_hash access!)
+    const privRes = await provPool.query(
+      `SELECT
+         pg_catalog.has_column_privilege('sgm_provision', 'public.sessions', 'gym_id', 'SELECT') AS sel_gym,
+         pg_catalog.has_column_privilege('sgm_provision', 'public.sessions', 'user_id', 'SELECT') AS sel_user,
+         pg_catalog.has_column_privilege('sgm_provision', 'public.sessions', 'revoked_at', 'SELECT') AS sel_revoked,
+         pg_catalog.has_column_privilege('sgm_provision', 'public.sessions', 'token_hash', 'SELECT') AS sel_token_hash,
+         (SELECT c.relforcerowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relname = 'sessions') AS force_rls`
+    );
+    expect(privRes.rows[0]!.sel_gym).toBe(true);
+    expect(privRes.rows[0]!.sel_user).toBe(true);
+    expect(privRes.rows[0]!.sel_revoked).toBe(true);
+    expect(privRes.rows[0]!.sel_token_hash).toBe(false);
+    expect(privRes.rows[0]!.force_rls).toBe(true);
+
+    // Seed isolated Gym A and Gym B owners with known old password + active sessions
+    const oldPassword = `OldPass-${generateUuid().slice(0, 8)}!`;
+    const newPassword = `NewPass-${generateUuid().slice(0, 8)}!`;
+    const oldHash = await hashPassword(oldPassword);
+
+    await withTenantTx('provision', gymA, async (c) => {
+      await c.query('UPDATE users SET password_hash = $3 WHERE gym_id = $1 AND id = $2', [gymA, userA, oldHash]);
+    });
+    await withTenantTx('provision', gymB, async (c) => {
+      await c.query('UPDATE users SET password_hash = $3 WHERE gym_id = $1 AND id = $2', [gymB, userB, oldHash]);
+    });
+
+    const sessionTokenA = generateOpaqueToken();
+    const sessionTokenB = generateOpaqueToken();
+    await withTenantTx('app', gymA, async (c) => {
+      await c.query(
+        "INSERT INTO sessions (id, gym_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '2 hours')",
+        [generateUuid(), gymA, userA, hashToken(sessionTokenA)]
+      );
+    });
+    await withTenantTx('app', gymB, async (c) => {
+      await c.query(
+        "INSERT INTO sessions (id, gym_id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '2 hours')",
+        [generateUuid(), gymB, userB, hashToken(sessionTokenB)]
+      );
+    });
+
+    // Issue single-use operator reset token for Gym A owner
+    const resetToken = generateOpaqueToken();
+    await withTenantTx('provision', gymA, async (c) => {
+      await c.query(
+        `INSERT INTO password_action_tokens (id, gym_id, user_id, purpose, token_hash, expires_at)
+         VALUES ($1, $2, $3, 'operator_reset', $4, NOW() + INTERVAL '1 hour')`,
+        [generateUuid(), gymA, userA, hashToken(resetToken)]
+      );
+    });
+
+    const prevBaseUrl = process.env.APP_BASE_URL;
+    process.env.APP_BASE_URL = 'http://localhost:3000';
+    try {
+      const makeReq = () =>
+        new NextRequest('http://localhost:3000/api/v1/auth/reset-password', {
+          method: 'POST',
+          headers: {
+            host: 'localhost:3000',
+            origin: 'http://localhost:3000',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ token: resetToken, password: newPassword }),
+        });
+
+      // 1. Successful reset
+      const res = await resetPasswordPost(makeReq());
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+
+      // 2. Consumed reset token rejected on replay
+      const replayRes = await resetPasswordPost(makeReq());
+      expect(replayRes.status).toBe(400);
+    } finally {
+      if (prevBaseUrl === undefined) delete process.env.APP_BASE_URL;
+      else process.env.APP_BASE_URL = prevBaseUrl;
+    }
+
+    // 3. Gym A session is revoked; Gym B session is completely unaffected
+    expect(
+      (await authPool.query('SELECT session_id FROM public.auth_lookup_session($1)', [hashToken(sessionTokenA)]))
+        .rowCount
+    ).toBe(0);
+    expect(
+      (await authPool.query('SELECT session_id FROM public.auth_lookup_session($1)', [hashToken(sessionTokenB)]))
+        .rowCount
+    ).toBe(1);
+
+    // 4. Old password rejected, new password accepted for Gym A owner
+    const updatedUser = await authPool.query(
+      'SELECT password_hash FROM public.auth_lookup_user_by_email($1)',
+      [emailA]
+    );
+    expect(updatedUser.rowCount).toBe(1);
+    const updatedHash = String(updatedUser.rows[0]!.password_hash);
+    expect(await verifyPassword(oldPassword, updatedHash)).toBe(false);
+    expect(await verifyPassword(newPassword, updatedHash)).toBe(true);
+  }, 20_000);
 });

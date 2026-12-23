@@ -9,7 +9,7 @@ psql -U postgres -c "CREATE DATABASE smart_gym_manager;"
 psql -U postgres -c "CREATE DATABASE smart_gym_manager_test;"
 
 # 2. Configure .env (from .env.example) and .env.test (from .env.test.example)
-# 3. Bootstrap -> Migrate (001–007) -> Finalize (dev DB)
+# 3. Bootstrap -> Migrate (001–008) -> Finalize (dev DB)
 npm run db:bootstrap
 npm run db:migrate
 npm run db:finalize
