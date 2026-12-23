@@ -1,0 +1,26 @@
+# GymNiti — Caddy Reverse Proxy (Oracle Cloud Infrastructure VM)
+# Automatic HTTPS via Let's Encrypt at ₹0 cost.
+# Set DOMAIN_NAME in .env before starting `docker compose --profile proxy up -d`.
+
+{$DOMAIN_NAME} {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy web:3000 {
+        health_uri /api/v1/health
+        health_interval 30s
+        health_timeout 5s
+    }
+
+    log {
+        output stdout
+        format json
+    }
+}

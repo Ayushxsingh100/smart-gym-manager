@@ -16,6 +16,8 @@
     "db:bootstrap": "tsx src/scripts/bootstrap-db.ts",
     "db:migrate": "tsx src/scripts/migrate.ts",
     "db:finalize": "tsx src/scripts/finalize-db.ts",
+    "db:verify": "tsx src/scripts/verify-db.ts",
+    "worker:start": "tsx src/worker-main.ts",
     "env:check": "tsx src/scripts/check-env.ts",
     "cli:provision": "tsx src/scripts/provision-gym.ts",
     "demo:seed": "tsx src/scripts/seed-demo.ts",

@@ -1,0 +1,30 @@
+# Dependencies and build outputs
+node_modules
+.next
+out
+dist
+coverage
+tsconfig.tsbuildinfo
+
+# Environment and secrets (NEVER bake into container images)
+.env
+.env.*
+!.env.example
+
+# Tests, docs, archives, and git metadata
+.git
+.gitignore
+docs
+tests
+release-archive
+test-results
+playwright-report
+*.dump
+*.sql.gz
+*.age
+*.gpg
+*.log
+*.zip
+*.png
+!public/**/*.png
+!src/app/apple-icon.png

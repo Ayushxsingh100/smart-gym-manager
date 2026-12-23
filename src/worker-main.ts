@@ -1,38 +1,40 @@
 import os from 'node:os';
 import { loadEnvFile } from './lib/env';
 import { closeAllPools } from '@/lib/db';
-import { claimNextJob, enqueueMissingDailyJobs, executeClaimedJob } from './automation/worker';
+import { logEvent } from '@/lib/logger';
+import { runAutomationBatch } from './automation/runner';
 
 loadEnvFile();
 
-const POLL_INTERVAL_MS = 30_000;
+const POLL_INTERVAL_MS = Math.max(
+  5_000,
+  Number.parseInt(process.env.WORKER_POLL_INTERVAL_MS ?? '30000', 10) || 30_000
+);
 const workerId = `${os.hostname()}-${process.pid}`;
 let stopping = false;
 
-async function tick() {
-  await enqueueMissingDailyJobs(new Date());
-  // Drain ready jobs sequentially (safe single-worker default)
-  while (!stopping) {
-    const job = await claimNextJob(workerId);
-    if (!job) break;
-    await executeClaimedJob(job, workerId, new Date());
-  }
-}
-
 async function main() {
-  console.log(`[worker] started ${workerId}`);
-  const shutdown = () => {
+  logEvent('info', 'worker_started', { workerId, pollIntervalMs: POLL_INTERVAL_MS });
+  const shutdown = (signal: string) => {
     stopping = true;
-    console.log('[worker] shutting down gracefully...');
+    logEvent('info', 'worker_shutdown_signal', { workerId, signal });
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   while (!stopping) {
     try {
-      await tick();
+      const result = await runAutomationBatch({
+        workerId,
+        maxJobs: 50,
+        timeBudgetMs: 120_000,
+        shouldStop: () => stopping,
+      });
+      if (result.enqueued > 0 || result.processed > 0) {
+        logEvent('info', 'worker_batch_completed', { ...result });
+      }
     } catch (err) {
-      console.error('[worker] tick error:', err);
+      logEvent('error', 'worker_tick_error', { workerId, error: err });
     }
     if (!stopping) {
       await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
@@ -40,10 +42,10 @@ async function main() {
   }
 
   await closeAllPools();
-  console.log('[worker] stopped');
+  logEvent('info', 'worker_stopped', { workerId });
 }
 
 main().catch((err) => {
-  console.error('[worker] fatal:', err);
+  logEvent('error', 'worker_fatal', { workerId, error: err });
   process.exit(1);
 });

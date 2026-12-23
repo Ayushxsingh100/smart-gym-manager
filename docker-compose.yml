@@ -1,0 +1,124 @@
+# GymNiti — Portable Docker Compose Stack (Local, Self-Hosted, and Oracle Cloud)
+# Compatible with Linux AMD64/x86-64 and ARM64/AArch64.
+#
+# Usage:
+#   cp .env.example .env   # fill in real local/OCI passwords (never commit .env!)
+#   docker compose up -d --build
+#   # Optional HTTPS reverse proxy (OCI VM):
+#   docker compose --profile proxy up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-smart_gym_manager}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-smart_gym_manager}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      INTEGRATION_ENABLED: "false"
+      DATABASE_URL_APP: ${DATABASE_URL_APP:?DATABASE_URL_APP is required}
+      DATABASE_URL_AUTH: ${DATABASE_URL_AUTH:?DATABASE_URL_AUTH is required}
+      DATABASE_URL_PROVISION: ${DATABASE_URL_PROVISION:?DATABASE_URL_PROVISION is required}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      DB_POOL_MAX_APP: ${DB_POOL_MAX_APP:-10}
+      DB_POOL_MAX_AUTH: ${DB_POOL_MAX_AUTH:-4}
+      SCRYPT_N: ${SCRYPT_N:-32768}
+      SCRYPT_R: ${SCRYPT_R:-8}
+      SCRYPT_P: ${SCRYPT_P:-3}
+      SCRYPT_MAX_CONCURRENCY: ${SCRYPT_MAX_CONCURRENCY:-2}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+    ports:
+      - "${WEB_BIND_ADDRESS:-127.0.0.1}:3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/v1/health | grep -q '\"status\":\"ok\"'"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      INTEGRATION_ENABLED: "false"
+      DATABASE_URL_WORKER: ${DATABASE_URL_WORKER:?DATABASE_URL_WORKER is required}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      DB_POOL_MAX_WORKER: ${DB_POOL_MAX_WORKER:-2}
+      WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-30000}
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["proxy"]
+    restart: unless-stopped
+    depends_on:
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME:-localhost}
+    volumes:
+      - ./deploy/oci/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

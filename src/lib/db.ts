@@ -1,8 +1,7 @@
-import { Pool, types, type PoolClient } from 'pg';
+import { Pool, types, type PoolClient, type PoolConfig } from 'pg';
 
-// P0 fix: Return PostgreSQL DATE columns (OID 1082) verbatim as 'YYYY-MM-DD'
-// strings instead of JS Date objects in local timezone (prevents String(d).slice(0,10)
-// returning "Mon Dec 21" and prevents UTC off-by-one shifts).
+// Return PostgreSQL DATE columns (OID 1082) verbatim as 'YYYY-MM-DD'
+// strings instead of JS Date objects in local timezone (prevents UTC off-by-one shifts).
 types.setTypeParser(1082, (val: string) => val);
 
 export type DbRoleName = 'app' | 'auth' | 'worker' | 'provision' | 'migrator';
@@ -24,6 +23,91 @@ function getEnvKey(role: DbRoleName): string {
   }
 }
 
+/**
+ * Determines provider-independent TLS configuration for PostgreSQL connections.
+ * Supports Neon, AWS RDS, OCI self-managed PostgreSQL, Docker, and localhost.
+ */
+export function resolveSslConfig(
+  connectionString: string,
+  env: Record<string, string | undefined> = process.env
+): PoolConfig['ssl'] {
+  const explicit = (env.DATABASE_SSL ?? '').trim().toLowerCase();
+  if (explicit === 'false' || explicit === 'disable' || explicit === 'off') {
+    return false;
+  }
+
+  let urlSslMode = '';
+  try {
+    const parsed = new URL(connectionString);
+    urlSslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
+  } catch {
+    // Ignore parse errors; caller validation will surface invalid DSNs safely
+  }
+
+  const shouldEnable =
+    explicit === 'true' ||
+    explicit === 'require' ||
+    explicit === 'verify-full' ||
+    urlSslMode === 'require' ||
+    urlSslMode === 'verify-ca' ||
+    urlSslMode === 'verify-full';
+
+  if (!shouldEnable) {
+    return undefined;
+  }
+
+  const ca = env.DATABASE_SSL_CA?.trim();
+  const rejectUnauthorized =
+    explicit === 'verify-full' || urlSslMode === 'verify-full' || urlSslMode === 'verify-ca' || Boolean(ca);
+
+  return {
+    rejectUnauthorized,
+    ...(ca ? { ca } : {}),
+  };
+}
+
+/**
+ * Computes safe pool max size per role.
+ * Serverless runtimes (e.g., Netlify Functions) default to smaller pools (max 2)
+ * to avoid exhausting managed PostgreSQL / PgBouncer connections under concurrency.
+ */
+export function resolvePoolMax(
+  role: DbRoleName,
+  env: Record<string, string | undefined> = process.env
+): number {
+  const roleEnvMap: Record<DbRoleName, string> = {
+    app: 'DB_POOL_MAX_APP',
+    auth: 'DB_POOL_MAX_AUTH',
+    worker: 'DB_POOL_MAX_WORKER',
+    provision: 'DB_POOL_MAX_PROVISION',
+    migrator: 'DB_POOL_MAX_MIGRATOR',
+  };
+  const override = Number.parseInt(env[roleEnvMap[role]] ?? '', 10);
+  if (Number.isInteger(override) && override >= 1 && override <= 50) {
+    return override;
+  }
+  const isServerless = env.NETLIFY === 'true' || env.SERVERLESS === 'true';
+  if (isServerless) {
+    return role === 'app' ? 2 : 1;
+  }
+  return role === 'app' ? 10 : 4;
+}
+
+export function buildPoolConfig(
+  role: DbRoleName,
+  connectionString: string,
+  env: Record<string, string | undefined> = process.env
+): PoolConfig {
+  const ssl = resolveSslConfig(connectionString, env);
+  return {
+    connectionString,
+    max: resolvePoolMax(role, env),
+    idleTimeoutMillis: env.NETLIFY === 'true' ? 10_000 : 30_000,
+    connectionTimeoutMillis: 8_000,
+    ...(ssl !== undefined ? { ssl } : {}),
+  };
+}
+
 export function getPool(role: DbRoleName): Pool {
   const existing = pools[role];
   if (existing) {
@@ -34,12 +118,7 @@ export function getPool(role: DbRoleName): Pool {
   if (!connectionString) {
     throw new Error(`Missing required environment variable: ${envKey}`);
   }
-  const pool = new Pool({
-    connectionString,
-    max: role === 'app' ? 10 : 4,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
-  });
+  const pool = new Pool(buildPoolConfig(role, connectionString));
   pools[role] = pool;
   return pool;
 }
@@ -47,7 +126,8 @@ export function getPool(role: DbRoleName): Pool {
 /**
  * Executes a callback inside an explicit transaction with transaction-local
  * tenant context (`app.current_gym_id`) bound to the SAME checked-out client.
- * Prevents pooled connection tenant-context leakage.
+ * Compatible with PgBouncer / Neon transaction-mode pooling and prevents
+ * pooled connection tenant-context leakage.
  */
 export async function withTenantTx<T>(
   role: 'app' | 'worker' | 'provision',
