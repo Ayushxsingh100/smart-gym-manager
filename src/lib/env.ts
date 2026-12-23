@@ -6,7 +6,10 @@ import path from 'node:path';
  * Never overwrites variables already provided in process.env.
  * Never prints secret values.
  */
-export function loadEnvFile(preferredFiles: string[] = ['.env.local', '.env']): string[] {
+export function loadEnvFile(
+  preferredFiles: string[] = ['.env.local', '.env'],
+  override = false
+): string[] {
   const loaded: string[] = [];
   const explicitFile = process.env.SGM_ENV_FILE;
   const candidates = explicitFile ? [explicitFile] : preferredFiles;
@@ -31,7 +34,7 @@ export function loadEnvFile(preferredFiles: string[] = ['.env.local', '.env']): 
         value = value.slice(1, -1);
       }
 
-      if (process.env[key] === undefined) {
+      if (override || process.env[key] === undefined) {
         process.env[key] = value;
       }
     }

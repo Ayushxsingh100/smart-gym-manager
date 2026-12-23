@@ -78,8 +78,7 @@ async function lookupPaymentReplay(
   client: import('pg').PoolClient,
   gymId: string,
   idempotencyKey: string,
-  fingerprint: string,
-  fallbackCheck: { feeId: string; amountPaise: bigint; paymentDate: string }
+  fingerprint: string
 ) {
   const existing = await client.query(
     `SELECT p.id, p.fee_obligation_id, p.amount_paise, p.payment_date, p.entry_type, p.request_fingerprint,
@@ -92,15 +91,13 @@ async function lookupPaymentReplay(
   const row = existing.rows[0];
   if (!row) return null;
 
-  const storedFp = row.request_fingerprint ? String(row.request_fingerprint) : null;
-  const matches = storedFp
-    ? storedFp === fingerprint
-    : String(row.fee_obligation_id) === fallbackCheck.feeId &&
-      String(row.entry_type) === 'manual_payment' &&
-      BigInt(String(row.amount_paise)) === fallbackCheck.amountPaise &&
-      String(row.payment_date).slice(0, 10) === fallbackCheck.paymentDate;
-
-  if (!matches) {
+  // Conservative handling for legacy pre-007 rows lacking a canonical request_fingerprint
+  if (!row.request_fingerprint) {
+    throw new ConflictError(
+      'Legacy payment record has no request fingerprint; cannot safely confirm idempotent replay'
+    );
+  }
+  if (String(row.request_fingerprint) !== fingerprint) {
     throw new ConflictError('Idempotency key already used for a different payment request');
   }
 
@@ -137,12 +134,9 @@ export async function recordManualPayment(
 
   try {
     return await withTenantTx('app', gymId, async (client) => {
-      const replay = await lookupPaymentReplay(client, gymId, input.idempotencyKey, fingerprint, {
-        feeId: input.feeId,
-        amountPaise,
-        paymentDate: input.paymentDate,
-      });
-      if (replay) return replay;
+      // Fast-path idempotency replay check before locking
+      const replayBefore = await lookupPaymentReplay(client, gymId, input.idempotencyKey, fingerprint);
+      if (replayBefore) return replayBefore;
 
       // Lock fee obligation row to serialize concurrent payments
       const feeRes = await client.query(
@@ -154,6 +148,11 @@ export async function recordManualPayment(
       if (!fee) {
         throw new NotFoundError('Fee obligation not found');
       }
+
+      // CRITICAL (Third Audit — Task 2): Re-check idempotency AFTER acquiring the row lock
+      // so a waiting identical retry sees the winner's committed row instead of failing overpayment.
+      const replayAfter = await lookupPaymentReplay(client, gymId, input.idempotencyKey, fingerprint);
+      if (replayAfter) return replayAfter;
 
       const due = BigInt(String(fee.amount_due_paise));
       const currentPaidRes = await client.query(
@@ -220,14 +219,9 @@ export async function recordManualPayment(
       };
     });
   } catch (err) {
-    // Handle concurrent identical-key race cleanly after rollback
     if (isPgUniqueViolation(err)) {
       const replay = await withTenantTx('app', gymId, (c) =>
-        lookupPaymentReplay(c, gymId, input.idempotencyKey, fingerprint, {
-          feeId: input.feeId,
-          amountPaise,
-          paymentDate: input.paymentDate,
-        })
+        lookupPaymentReplay(c, gymId, input.idempotencyKey, fingerprint)
       );
       if (replay) return replay;
     }
@@ -239,8 +233,7 @@ async function lookupReversalReplay(
   client: import('pg').PoolClient,
   gymId: string,
   idempotencyKey: string,
-  fingerprint: string,
-  fallbackCheck: { paymentId: string; reason: string }
+  fingerprint: string
 ) {
   const replayRes = await client.query(
     `SELECT p.id, p.reverses_payment_id, p.amount_paise, p.reversal_reason, p.entry_type, p.request_fingerprint,
@@ -253,14 +246,12 @@ async function lookupReversalReplay(
   const row = replayRes.rows[0];
   if (!row) return null;
 
-  const storedFp = row.request_fingerprint ? String(row.request_fingerprint) : null;
-  const matches = storedFp
-    ? storedFp === fingerprint
-    : String(row.entry_type) === 'reversal' &&
-      String(row.reverses_payment_id) === fallbackCheck.paymentId &&
-      String(row.reversal_reason ?? '') === fallbackCheck.reason;
-
-  if (!matches) {
+  if (!row.request_fingerprint) {
+    throw new ConflictError(
+      'Legacy reversal record has no request fingerprint; cannot safely confirm idempotent replay'
+    );
+  }
+  if (String(row.request_fingerprint) !== fingerprint) {
     throw new ConflictError('Idempotency key already used for a different reversal request');
   }
 
@@ -290,11 +281,8 @@ export async function reversePayment(
 
   try {
     return await withTenantTx('app', gymId, async (client) => {
-      const replay = await lookupReversalReplay(client, gymId, input.idempotencyKey, fingerprint, {
-        paymentId: input.paymentId,
-        reason,
-      });
-      if (replay) return replay;
+      const replayBefore = await lookupReversalReplay(client, gymId, input.idempotencyKey, fingerprint);
+      if (replayBefore) return replayBefore;
 
       const gymRes = await client.query('SELECT timezone FROM gyms WHERE id = $1', [gymId]);
       const todayIst = getBusinessDate(new Date(), String(gymRes.rows[0]!.timezone));
@@ -312,6 +300,14 @@ export async function reversePayment(
         throw new Error('Cannot reverse a reversal entry');
       }
 
+      // Acquire parent obligation lock FIRST, then re-check idempotency
+      const feeRes = await client.query(
+        'SELECT id, amount_due_paise FROM fee_obligations WHERE gym_id = $1 AND id = $2 FOR UPDATE',
+        [gymId, orig.fee_obligation_id]
+      );
+      const replayAfter = await lookupReversalReplay(client, gymId, input.idempotencyKey, fingerprint);
+      if (replayAfter) return replayAfter;
+
       const alreadyReversed = await client.query(
         'SELECT 1 FROM payment_records WHERE gym_id = $1 AND reverses_payment_id = $2',
         [gymId, input.paymentId]
@@ -320,10 +316,6 @@ export async function reversePayment(
         throw new ConflictError('This payment has already been reversed');
       }
 
-      const feeRes = await client.query(
-        'SELECT id, amount_due_paise FROM fee_obligations WHERE gym_id = $1 AND id = $2 FOR UPDATE',
-        [gymId, orig.fee_obligation_id]
-      );
       const due = BigInt(String(feeRes.rows[0]!.amount_due_paise));
       const origAmount = BigInt(String(orig.amount_paise));
       const reversalAmount = -origAmount;
@@ -389,10 +381,7 @@ export async function reversePayment(
   } catch (err) {
     if (isPgUniqueViolation(err)) {
       const replay = await withTenantTx('app', gymId, (c) =>
-        lookupReversalReplay(c, gymId, input.idempotencyKey, fingerprint, {
-          paymentId: input.paymentId,
-          reason,
-        })
+        lookupReversalReplay(c, gymId, input.idempotencyKey, fingerprint)
       );
       if (replay) return replay;
     }
@@ -404,8 +393,7 @@ async function lookupRenewalReplay(
   client: import('pg').PoolClient,
   gymId: string,
   renewalIdempotencyKey: string,
-  fingerprint: string,
-  fallbackCheck: { membershipId: string; planId: string }
+  fingerprint: string
 ) {
   const replayRes = await client.query(
     `SELECT ms.id, ms.previous_membership_id, ms.plan_id, ms.start_date, ms.end_date,
@@ -419,13 +407,13 @@ async function lookupRenewalReplay(
   const row = replayRes.rows[0];
   if (!row) return null;
 
-  const storedFp = row.request_fingerprint ? String(row.request_fingerprint) : null;
-  const matches = storedFp
-    ? storedFp === fingerprint
-    : String(row.previous_membership_id) === fallbackCheck.membershipId &&
-      String(row.plan_id) === fallbackCheck.planId;
-
-  if (!matches) {
+  // Conservative handling for legacy pre-007 rows lacking a canonical request_fingerprint
+  if (!row.request_fingerprint) {
+    throw new ConflictError(
+      'Legacy renewal record has no request fingerprint; cannot safely confirm idempotent replay'
+    );
+  }
+  if (String(row.request_fingerprint) !== fingerprint) {
     throw new ConflictError('Renewal idempotency key already used for a different renewal request');
   }
 
@@ -447,10 +435,9 @@ async function lookupRenewalReplay(
 /**
  * Workflow 3: Atomic membership renewal with:
  * - Complete canonical SHA-256 request fingerprint on renewalIdempotencyKey
+ * - Post-lock replay re-check (guarantees identical concurrent waiting retries succeed!)
+ * - Conservative ConflictError for legacy rows with NULL request_fingerprint
  * - Early renewal creates a `scheduled` future membership (current stays valid!)
- * - Rejects stacking if member already has a `scheduled` future period (409)
- * - Default full fee satisfaction; supports Q-03 deferred-fee exception with mandatory note
- * - Cancels obsolete reminders on the previous membership (FR-21)
  */
 export async function renewMembership(
   gymId: string,
@@ -471,11 +458,8 @@ export async function renewMembership(
 
   try {
     return await withTenantTx('app', gymId, async (client) => {
-      const replay = await lookupRenewalReplay(client, gymId, input.renewalIdempotencyKey, fingerprint, {
-        membershipId: input.membershipId,
-        planId: input.planId,
-      });
-      if (replay) return replay;
+      const replayBefore = await lookupRenewalReplay(client, gymId, input.renewalIdempotencyKey, fingerprint);
+      if (replayBefore) return replayBefore;
 
       const gymRes = await client.query('SELECT timezone, expiring_window_days FROM gyms WHERE id = $1', [gymId]);
       const todayIst = getBusinessDate(new Date(), String(gymRes.rows[0]!.timezone));
@@ -490,6 +474,11 @@ export async function renewMembership(
       if (!cur) {
         throw new NotFoundError('Membership not found');
       }
+
+      // CRITICAL (Third Audit — Task 2): Re-check idempotency AFTER acquiring the row lock
+      // so a waiting identical renewal sees the winner's committed row instead of failing successor check.
+      const replayAfter = await lookupRenewalReplay(client, gymId, input.renewalIdempotencyKey, fingerprint);
+      if (replayAfter) return replayAfter;
 
       const succRes = await client.query(
         'SELECT id, start_date, end_date FROM memberships WHERE gym_id = $1 AND previous_membership_id = $2',
@@ -678,10 +667,7 @@ export async function renewMembership(
   } catch (err) {
     if (isPgUniqueViolation(err)) {
       const replay = await withTenantTx('app', gymId, (c) =>
-        lookupRenewalReplay(c, gymId, input.renewalIdempotencyKey, fingerprint, {
-          membershipId: input.membershipId,
-          planId: input.planId,
-        })
+        lookupRenewalReplay(c, gymId, input.renewalIdempotencyKey, fingerprint)
       );
       if (replay) return replay;
     }

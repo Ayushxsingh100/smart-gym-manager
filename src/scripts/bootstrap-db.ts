@@ -102,8 +102,9 @@ async function main() {
     await client.query('CREATE EXTENSION IF NOT EXISTS btree_gist');
 
     console.log('[bootstrap] Granted schema/connect privileges and ensured btree_gist extension');
-    console.log('[bootstrap] Next step: run `npm run db:migrate` using DATABASE_URL_MIGRATOR.');
-    console.log('[bootstrap] Note: migration 006 revokes CREATE on schema public from sgm_definer after ownership transfer.');
+    console.log('[bootstrap] Next steps:');
+    console.log('[bootstrap]   1. Run `npm run db:migrate` using DATABASE_URL_MIGRATOR.');
+    console.log('[bootstrap]   2. Run `npm run db:finalize` using DATABASE_URL_ADMIN to revoke temporary CREATE from sgm_definer.');
   } finally {
     client.release();
     await pool.end();

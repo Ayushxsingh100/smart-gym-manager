@@ -88,6 +88,12 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue,
       expect(r.rolbypassrls).toBe(false);
     }
 
+    // Verify sgm_definer does NOT retain CREATE on schema public after npm run db:finalize
+    const createCheck = await workerPool.query(
+      "SELECT pg_catalog.has_schema_privilege('sgm_definer', 'public', 'CREATE') AS can_create"
+    );
+    expect(Boolean(createCheck.rows[0]!.can_create)).toBe(false);
+
     // auth_lookup_user_by_email finds Gym A owner
     const userRes = await authPool.query('SELECT id, gym_id FROM public.auth_lookup_user_by_email($1)', [emailA]);
     expect(userRes.rowCount).toBe(1);
@@ -498,6 +504,114 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue,
     const monthly = await getMonthlyCollectionReport(gymA, '2026-12');
     expect(BigInt(dash.openingBalancesPaise)).toBeGreaterThanOrEqual(70000n);
     expect(BigInt(monthly.openingBalancesPaise)).toBeGreaterThanOrEqual(70000n);
+  });
+
+  // Third Audit Task 2: deterministic row-lock contention tests (no timing-luck Promise.all!)
+  it('replays identical concurrent payment, renewal, and reversal requests under deliberate row lock', async () => {
+    const plan = await createPlan(gymA, userA, { name: 'Lock Test 30', durationDays: 30, priceRupees: '1000' });
+    const reg = await registerMemberWithPlan(gymA, userA, {
+      fullName: 'Lock Contention',
+      phone: '9876500123',
+      planId: plan.id,
+      startDate: '2026-12-21',
+    });
+
+    // 1. Deliberately hold fee_obligations row lock while two identical FULL payment requests wait
+    const payKey = `lock-pay-${generateUuid()}`;
+    const lockClient = await getPool('app').connect();
+    let payResults: Awaited<ReturnType<typeof recordManualPayment>>[];
+    try {
+      await lockClient.query('BEGIN');
+      await lockClient.query("SELECT set_config('app.current_gym_id', $1, true)", [gymA]);
+      await lockClient.query('SELECT id FROM fee_obligations WHERE gym_id = $1 AND id = $2 FOR UPDATE', [
+        gymA,
+        reg.feeId,
+      ]);
+
+      const p1 = recordManualPayment(gymA, userA, {
+        feeId: reg.feeId,
+        amountRupees: '1000',
+        paymentDate: '2026-12-21',
+        idempotencyKey: payKey,
+      });
+      const p2 = recordManualPayment(gymA, userA, {
+        feeId: reg.feeId,
+        amountRupees: '1000.00',
+        paymentDate: '2026-12-21',
+        idempotencyKey: payKey,
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      await lockClient.query('COMMIT');
+      payResults = await Promise.all([p1, p2]);
+    } finally {
+      lockClient.release();
+    }
+    expect(payResults[0]!.paymentId).toBe(payResults[1]!.paymentId);
+    expect([payResults[0]!.replayed, payResults[1]!.replayed].sort()).toEqual([false, true]);
+
+    // 2. Deliberately hold memberships row lock while two identical renewal requests wait
+    const renKey = `lock-ren-${generateUuid()}`;
+    const lockClient2 = await getPool('app').connect();
+    let renResults: Awaited<ReturnType<typeof renewMembership>>[];
+    try {
+      await lockClient2.query('BEGIN');
+      await lockClient2.query("SELECT set_config('app.current_gym_id', $1, true)", [gymA]);
+      await lockClient2.query('SELECT id FROM memberships WHERE gym_id = $1 AND id = $2 FOR UPDATE', [
+        gymA,
+        reg.membershipId,
+      ]);
+
+      const r1 = renewMembership(gymA, userA, {
+        membershipId: reg.membershipId,
+        planId: plan.id,
+        renewalIdempotencyKey: renKey,
+        paymentRupees: '1000',
+      });
+      const r2 = renewMembership(gymA, userA, {
+        membershipId: reg.membershipId,
+        planId: plan.id,
+        renewalIdempotencyKey: renKey,
+        paymentRupees: '1000.00',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      await lockClient2.query('COMMIT');
+      renResults = await Promise.all([r1, r2]);
+    } finally {
+      lockClient2.release();
+    }
+    expect(renResults[0]!.membershipId).toBe(renResults[1]!.membershipId);
+    expect([renResults[0]!.replayed, renResults[1]!.replayed].sort()).toEqual([false, true]);
+
+    // 3. Deliberately hold fee_obligations lock while two identical reversal requests wait
+    const revKey = `lock-rev-${generateUuid()}`;
+    const lockClient3 = await getPool('app').connect();
+    let revResults: Awaited<ReturnType<typeof reversePayment>>[];
+    try {
+      await lockClient3.query('BEGIN');
+      await lockClient3.query("SELECT set_config('app.current_gym_id', $1, true)", [gymA]);
+      await lockClient3.query('SELECT id FROM fee_obligations WHERE gym_id = $1 AND id = $2 FOR UPDATE', [
+        gymA,
+        reg.feeId,
+      ]);
+
+      const v1 = reversePayment(gymA, userA, {
+        paymentId: payResults[0]!.paymentId,
+        reason: 'Contended reversal',
+        idempotencyKey: revKey,
+      });
+      const v2 = reversePayment(gymA, userA, {
+        paymentId: payResults[0]!.paymentId,
+        reason: 'Contended reversal',
+        idempotencyKey: revKey,
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      await lockClient3.query('COMMIT');
+      revResults = await Promise.all([v1, v2]);
+    } finally {
+      lockClient3.release();
+    }
+    expect(revResults[0]!.reversalId).toBe(revResults[1]!.reversalId);
+    expect([revResults[0]!.replayed, revResults[1]!.replayed].sort()).toEqual([false, true]);
   });
 
   it('enforces standalone DB constraint chk_v1_standalone_only', async () => {

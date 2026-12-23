@@ -184,14 +184,8 @@ BEGIN
 END;
 $$;
 
--- Transfer ownership strictly to non-login sgm_definer
-ALTER FUNCTION public.auth_lookup_user_by_email(TEXT) OWNER TO sgm_definer;
-ALTER FUNCTION public.auth_lookup_session(TEXT) OWNER TO sgm_definer;
-ALTER FUNCTION public.auth_lookup_action_token(TEXT, TEXT) OWNER TO sgm_definer;
-ALTER FUNCTION public.worker_list_gyms_for_scheduling() OWNER TO sgm_definer;
-ALTER FUNCTION public.worker_cleanup_expired_sessions() OWNER TO sgm_definer;
-
--- Lock down EXECUTE strictly to the exact runtime caller role
+-- 1. Lock down EXECUTE strictly to the exact runtime caller role BEFORE transferring ownership
+--    (sgm_migrator has NOINHERIT and loses ownership rights after ALTER FUNCTION ... OWNER TO).
 REVOKE ALL ON FUNCTION public.auth_lookup_user_by_email(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_lookup_session(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_lookup_action_token(TEXT, TEXT) FROM PUBLIC;
@@ -204,13 +198,13 @@ GRANT EXECUTE ON FUNCTION public.auth_lookup_action_token(TEXT, TEXT) TO sgm_aut
 GRANT EXECUTE ON FUNCTION public.worker_list_gyms_for_scheduling() TO sgm_worker;
 GRANT EXECUTE ON FUNCTION public.worker_cleanup_expired_sessions() TO sgm_worker;
 
--- Ensure sgm_definer cannot create new objects in public after ownership transfer
-DO $$
-BEGIN
-    BEGIN
-        REVOKE CREATE ON SCHEMA public FROM sgm_definer;
-    EXCEPTION WHEN insufficient_privilege THEN
-        NULL;
-    END;
-END
-$$;
+-- 2. Transfer ownership strictly to non-login, NOBYPASSRLS sgm_definer
+ALTER FUNCTION public.auth_lookup_user_by_email(TEXT) OWNER TO sgm_definer;
+ALTER FUNCTION public.auth_lookup_session(TEXT) OWNER TO sgm_definer;
+ALTER FUNCTION public.auth_lookup_action_token(TEXT, TEXT) OWNER TO sgm_definer;
+ALTER FUNCTION public.worker_list_gyms_for_scheduling() OWNER TO sgm_definer;
+ALTER FUNCTION public.worker_cleanup_expired_sessions() OWNER TO sgm_definer;
+
+-- NOTE: Temporary CREATE privilege on schema public granted during db:bootstrap is
+-- revoked explicitly by the privileged post-migration script `npm run db:finalize`
+-- (using setup-only DATABASE_URL_ADMIN), which asserts has_schema_privilege = FALSE.
