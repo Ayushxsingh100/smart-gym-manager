@@ -49,20 +49,25 @@ docker compose ps   # wait until healthy
 ```
 *(Port 5432 stays strictly inside the private Docker `internal` bridge network!)*
 
-### 6. Enter Maintenance / Read-Only Mode on Source (Prevent Split-Brain Dual Writes!)
-Before taking the final backup:
-1. Disable Netlify scheduled functions (remove `DATABASE_URL_WORKER` on Netlify).
-2. Switch Neon source database to **read-only** and terminate active writer sessions:
+### 6. Quiesce ALL Source Writers (Real Write Barrier — NOT `default_transaction_read_only` Alone!)
+> **Important:** `default_transaction_read_only = on` alone is **NOT** an absolute write barrier (existing sessions or transactions overriding `SET TRANSACTION READ WRITE` can bypass it). Apply **all three** layers below:
+
+1. **Application layer:** Disable Netlify scheduled functions (remove `DATABASE_URL_WORKER` from Netlify) and pause writes on the Netlify web site (enable maintenance mode or temporarily remove `DATABASE_URL_APP` / `DATABASE_URL_PROVISION` during cutover).
+2. **Database privilege layer (authoritative barrier):** Temporarily revoke write grants from all runtime roles AND set database read-only default:
    ```sql
    -- Run as neondb_owner via Neon DIRECT connection
+   REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public FROM sgm_app, sgm_worker, sgm_provision;
    ALTER DATABASE neondb SET default_transaction_read_only = on;
+   ```
+3. **Terminate existing active writer sessions:**
+   ```sql
    SELECT pg_terminate_backend(pid)
    FROM pg_stat_activity
    WHERE datname = current_database()
      AND usename IN ('sgm_app', 'sgm_worker', 'sgm_provision')
      AND pid <> pg_backend_pid();
    ```
-   *(All subsequent writes to Neon fail closed immediately — zero risk of writing to two databases!)*
+   Confirm `0` active writer sessions remain before taking the final backup!
 
 ### 7. Take Final Encrypted Full-Fidelity Backup from Neon
 ```bash
@@ -129,9 +134,13 @@ docker compose --profile proxy up -d caddy
 30 20 * * * cd /home/ubuntu/gymniti && DATABASE_URL_ADMIN="postgresql://postgres:<pw>@postgres:5432/smart_gym_manager" BACKUP_AGE_RECIPIENT="age1..." BACKUP_REQUIRE_ENCRYPTION=true docker run --rm --network gymniti_internal -v /home/ubuntu/gymniti:/work -v /var/backups/gymniti:/backups -w /work postgres:16-alpine sh -c "apk add --no-cache age bash && ./scripts/backup-db.sh /backups 30" >> /var/log/gymniti-backup.log 2>&1
 ```
 
-### 18. Rollback Plan (If Cutover Fails)
-1. Stop OCI `worker` and `web` (`docker compose stop worker web`) — **zero split-brain writes!**
-2. Point DNS `A` record back to Netlify.
-3. Re-enable Neon writes (`ALTER DATABASE neondb SET default_transaction_read_only = off;`).
-4. Re-enable `DATABASE_URL_WORKER` on Netlify.
-5. Keep OCI PostgreSQL intact for root-cause inspection.
+### 18. Rollback Plan & Mandatory Reconciliation (If Cutover Fails)
+1. Stop OCI `worker` and `web` immediately (`docker compose stop worker web`) — **freeze OCI writes first!**
+2. **If ANY new financial, member, or renewal writes already occurred on OCI:**
+   - **Do NOT blindly switch back and lose customer records!**
+   - Export the delta rows (`created_at >= <cutover_ts>` on `members`, `memberships`, `fee_obligations`, `payment_records`, `follow_up_tasks`, `audit_logs`) from OCI PostgreSQL.
+   - Reconcile and replay/verify those records (preserving exact UUIDs & idempotency keys) into Neon before reopening writes.
+3. Point DNS `A` record back to Netlify.
+4. Restore Neon write grants (`GRANT ...` per migrations `002`–`008` or run `db:migrate`/restore grants) and `ALTER DATABASE neondb SET default_transaction_read_only = off;`.
+5. Re-enable `DATABASE_URL_APP`, `DATABASE_URL_PROVISION`, and `DATABASE_URL_WORKER` on Netlify.
+6. Keep OCI PostgreSQL intact for root-cause inspection.

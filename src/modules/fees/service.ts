@@ -97,34 +97,46 @@ export async function listFeesWithMeta(
     }
     const whereSql = whereClauses.join(' AND ');
 
-    // Authoritative server-side aggregates across ALL matching fee records (never capped at 500!)
-    const aggRes = await client.query(
-      `SELECT
-         COUNT(*)::int AS total_count,
-         COALESCE(SUM(fo.amount_due_paise), 0)::text AS total_due_paise,
-         COALESCE(SUM(fo.amount_paid_paise), 0)::text AS total_paid_paise,
-         COALESCE(SUM(fo.amount_due_paise - fo.amount_paid_paise), 0)::text AS total_outstanding_paise
+    // Filtered count for pagination ONLY (never changes account-wide summary totals!)
+    const countRes = await client.query(
+      `SELECT COUNT(*)::int AS total_count
        FROM fee_obligations fo
        JOIN members m ON m.gym_id = fo.gym_id AND m.id = fo.member_id
        WHERE ${whereSql}`,
       filterParams
     );
 
-    // Distinct ledger breakdown: actual net collections vs historical opening balances (never conflated!)
+    // Account-wide authoritative aggregates across ALL fee obligations in this gym
+    // (selecting Pending/Paid filter or search NEVER makes account-wide Pending look like ₹0!)
+    const aggRes = await client.query(
+      `SELECT
+         COALESCE(SUM(fo.amount_due_paise), 0)::text AS total_due_paise,
+         COALESCE(SUM(fo.amount_paid_paise), 0)::text AS total_paid_paise,
+         COALESCE(SUM(fo.amount_due_paise - fo.amount_paid_paise), 0)::text AS total_outstanding_paise
+       FROM fee_obligations fo
+       WHERE fo.gym_id = $1`,
+      [gymId]
+    );
+
+    // Distinct ledger breakdown: actual net collections vs NET opening balances
+    // (opening_balance reversals properly reduce opening_balances_paise!)
     const ledgerRes = await client.query(
       `SELECT
          COALESCE(SUM(p.amount_paise) FILTER (
            WHERE p.entry_type = 'manual_payment'
               OR (p.entry_type = 'reversal' AND orig.entry_type = 'manual_payment')
          ), 0)::text AS net_collections_paise,
-         COALESCE(SUM(p.amount_paise) FILTER (WHERE p.entry_type = 'opening_balance'), 0)::text AS opening_balances_paise
+         COALESCE(SUM(p.amount_paise) FILTER (
+           WHERE p.entry_type = 'opening_balance'
+              OR (p.entry_type = 'reversal' AND orig.entry_type = 'opening_balance')
+         ), 0)::text AS opening_balances_paise
        FROM payment_records p
        LEFT JOIN payment_records orig ON orig.gym_id = p.gym_id AND orig.id = p.reverses_payment_id
        WHERE p.gym_id = $1`,
       [gymId]
     );
 
-    const totalCount = Number(aggRes.rows[0]!.total_count);
+    const totalCount = Number(countRes.rows[0]!.total_count);
     const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
     const dataParams = [...filterParams, pageSize, offset];

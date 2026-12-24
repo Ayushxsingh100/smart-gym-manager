@@ -36,6 +36,7 @@ interface DashboardData {
   filter: { fromDate: string; toDate: string };
   totalMembers: number;
   activeMembers: number;
+  pureActiveMembers?: number;
   scheduledMembers: number;
   expiringMembers: number;
   expiredMembers: number;
@@ -126,8 +127,8 @@ export default function DashboardPage() {
 
   const receivedPaise = BigInt(data?.netCollectionsPaise ?? '0');
   const pendingPaise = BigInt(data?.outstandingFeesPaise ?? '0');
-  // GymNiti rule: Active does not include Ending soon so Active + Ending soon + Ended = All members
-  const pureActive = data ? Math.max(0, data.activeMembers - data.expiringMembers) : 0;
+  // GymNiti rule: Active does not include Ending soon so Active + Ending soon + Ended (+ Scheduled) = All members
+  const pureActive = data ? (data.pureActiveMembers ?? Math.max(0, data.activeMembers - data.expiringMembers)) : 0;
 
   const todayRows = sortMembersGymNiti(
     members.filter((m) => {

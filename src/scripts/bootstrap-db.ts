@@ -16,6 +16,7 @@
  *   npm run db:bootstrap
  */
 import { Pool } from 'pg';
+import { buildPoolConfig } from '../lib/db';
 import { loadEnvFile } from '../lib/env';
 
 loadEnvFile();
@@ -34,7 +35,7 @@ async function main() {
     throw new Error('DATABASE_URL_ADMIN is required for bootstrap (setup-only; never expose to web runtime).');
   }
 
-  const pool = new Pool({ connectionString: adminUrl, max: 1 });
+  const pool = new Pool({ ...buildPoolConfig('admin', adminUrl), max: 1 });
   const client = await pool.connect();
   try {
     const dbRes = await client.query('SELECT current_database() AS db, current_setting(\'server_version_num\')::int AS ver');

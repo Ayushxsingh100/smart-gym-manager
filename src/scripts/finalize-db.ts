@@ -12,6 +12,7 @@
  * Safe and idempotent to run repeatedly.
  */
 import { Pool } from 'pg';
+import { buildPoolConfig } from '../lib/db';
 import { loadEnvFile } from '../lib/env';
 
 loadEnvFile();
@@ -22,7 +23,7 @@ async function main() {
     throw new Error('DATABASE_URL_ADMIN is required for post-migration finalization (setup-only).');
   }
 
-  const pool = new Pool({ connectionString: adminUrl, max: 1 });
+  const pool = new Pool({ ...buildPoolConfig('admin', adminUrl), max: 1 });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');

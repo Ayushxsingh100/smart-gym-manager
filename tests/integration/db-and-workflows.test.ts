@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { NextRequest } from 'next/server';
 import { addDays } from '@/lib/dates';
 import { assertSafeTestDatabaseUrl, loadEnvFile } from '@/lib/env';
-import { closeAllPools, getPool, withTenantTx } from '@/lib/db';
+import { Pool } from 'pg';
+import { buildPoolConfig, closeAllPools, getPool, withTenantTx } from '@/lib/db';
+import { runAutomationBatch } from '@/automation/runner';
 import { hashPassword, verifyPassword } from '@/modules/auth/password';
 import { generateOpaqueToken, generateUuid, hashToken } from '@/modules/auth/tokens';
 import { POST as resetPasswordPost } from '@/app/api/v1/auth/reset-password/route';
@@ -797,5 +799,86 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue,
     const searchRes = await listMembersWithMeta(gymBig, { search: 'Zebra Needle Member 515', page: 1, pageSize: 20 });
     expect(searchRes.counts.all).toBe(1);
     expect(searchRes.rows.map((r) => r.full_name)).toEqual(['Zebra Needle Member 515']);
+
+    // Account-wide summary totals MUST stay identical when UI filters to Paid or Pending
+    const filteredPaid = await listFeesWithMeta(gymBig, { status: 'paid', page: 1, pageSize: 50 });
+    expect(filteredPaid.pagination.totalCount).toBe(420);
+    expect(filteredPaid.summary.totalOutstandingPaise).toBe('500000');
+    expect(filteredPaid.summary.netCollectionsPaise).toBe('4200000');
+    expect(filteredPaid.summary.openingBalancesPaise).toBe('500000');
   }, 30_000);
+
+  // Cloud Release Blocker Tasks 1, 2 & 5 regressions (real PostgreSQL)
+  it('completes jobs cleanly with DB_POOL_MAX_WORKER=1 and consistent execution log outcome', async () => {
+    const prevWorkerMax = process.env.DB_POOL_MAX_WORKER;
+    await closeAllPools();
+    process.env.DB_POOL_MAX_WORKER = '1';
+    try {
+      const bizDate = '2027-08-10';
+      const batch = await runAutomationBatch({
+        workerId: 'single-conn-worker',
+        nowInstant: new Date(`${bizDate}T03:00:00Z`),
+        maxJobs: 3,
+        timeBudgetMs: 10_000,
+        cleanupReserveMs: 1_000,
+      });
+      expect(batch.failed).toBe(0);
+      expect(batch.elapsedMs).toBeLessThan(8_000);
+
+      // Every succeeded job MUST have matching succeeded execution log (never stuck 'running')
+      const stuckRes = await getPool('worker').query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM job_execution_logs l
+         JOIN background_jobs j ON j.id = l.job_id
+         WHERE j.status = 'succeeded' AND l.outcome = 'running'`
+      );
+      expect(Number(stuckRes.rows[0]!.cnt)).toBe(0);
+    } finally {
+      await closeAllPools();
+      if (prevWorkerMax === undefined) delete process.env.DB_POOL_MAX_WORKER;
+      else process.env.DB_POOL_MAX_WORKER = prevWorkerMax;
+    }
+  });
+
+  it('cancels contended job claim within real deadline budget (never hangs past timeBudgetMs)', async () => {
+    const lockPool = new Pool({ ...buildPoolConfig('admin', process.env.DATABASE_URL_ADMIN ?? process.env.DATABASE_URL_WORKER!), max: 1 });
+    const locker = await lockPool.connect();
+    try {
+      await locker.query('BEGIN');
+      await locker.query('LOCK TABLE background_jobs IN ACCESS EXCLUSIVE MODE');
+      const started = Date.now();
+      const res = await runAutomationBatch({
+        workerId: 'deadline-worker',
+        nowInstant: new Date('2027-08-11T03:00:00Z'),
+        maxJobs: 5,
+        timeBudgetMs: 1_500,
+        cleanupReserveMs: 500,
+        minJobStartBudgetMs: 250,
+      });
+      const elapsed = Date.now() - started;
+      expect(res.stoppedReason).toBe('time_budget');
+      expect(elapsed).toBeLessThan(2_200);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => {});
+      locker.release();
+      await lockPool.end();
+    }
+  });
+
+  it('reflects opening_balance reversals accurately in net openingBalancesPaise', async () => {
+    const csv = ['name,phone,plan,start_date,opening_paid', 'Opening Rev User,9876500911,Early Test,2026-12-21,600'].join('\n');
+    await commitMemberCsvImport(gymA, userA, csv);
+    const before = await listFeesWithMeta(gymA, { page: 1, pageSize: 10 });
+    const origRes = await withTenantTx('app', gymA, async (c) =>
+      (await c.query("SELECT id FROM payment_records WHERE gym_id = $1 AND entry_type = 'opening_balance' AND amount_paise = 60000 ORDER BY created_at DESC LIMIT 1", [gymA])).rows[0]
+    );
+    await reversePayment(gymA, userA, {
+      paymentId: String(origRes!.id),
+      reason: 'Imported wrong opening balance',
+      idempotencyKey: `rev-ob-${generateUuid()}`,
+    });
+    const after = await listFeesWithMeta(gymA, { page: 1, pageSize: 10 });
+    expect(BigInt(after.summary.openingBalancesPaise)).toBe(BigInt(before.summary.openingBalancesPaise) - 60000n);
+    expect(BigInt(after.summary.netCollectionsPaise)).toBe(BigInt(before.summary.netCollectionsPaise));
+  });
 });

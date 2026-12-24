@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Full-fidelity PostgreSQL backup script for GymNiti (Linux / macOS / Oracle Cloud VM).
-# Preserves schema ownership, sgm_definer function ownership, column-level GRANTs,
-# REVOKE EXECUTE FROM PUBLIC, and FORCE ROW LEVEL SECURITY policies.
-# Fails safely if encryption is requested (BACKUP_REQUIRE_ENCRYPTION=true or
-# BACKUP_AGE_RECIPIENT set) and `age` is unavailable.
+# - LF line endings enforced via .gitattributes.
+# - Restrictive umask 077 so dumps, temp files, and checksums are owner-only (0600).
+# - Writes PORTABLE filename-only SHA-256 checksum records (safe after moving/relocating archives).
+# - Fails safely if encryption is requested and `age` is unavailable (never writes plaintext fallback).
 set -euo pipefail
+umask 077
 
 OUT_DIR="${1:-./backups}"
 RETAIN_DAYS="${2:-30}"
@@ -57,10 +58,12 @@ if [[ "$REQUIRE_ENC" == "true" ]]; then
   echo "[backup] Encrypted backup created: ${ENC_FILE} (plaintext dump removed)"
 fi
 
+# Portable filename-only SHA-256 record (works regardless of relative/absolute/relocated paths)
+FINAL_NAME="$(basename "$FINAL_FILE")"
 SHA_FILE="${FINAL_FILE}.sha256"
-sha256sum "$FINAL_FILE" > "$SHA_FILE"
+(cd "$(dirname "$FINAL_FILE")" && sha256sum "$FINAL_NAME" > "$(basename "$SHA_FILE")")
 chmod 600 "$SHA_FILE"
-echo "[backup] SHA-256 recorded: ${SHA_FILE}"
+echo "[backup] Portable SHA-256 recorded: ${SHA_FILE}"
 
 if [[ "$RETAIN_DAYS" -gt 0 ]]; then
   find "$OUT_DIR" -maxdepth 1 -type f \

@@ -10,11 +10,20 @@ export class LeaseLostError extends Error {
   }
 }
 
+export class DeadlineExceededError extends Error {
+  constructor(phase: string) {
+    super(`Automation deadline exceeded during ${phase}`);
+    this.name = 'DeadlineExceededError';
+  }
+}
+
 export interface JobExecutionBudget {
   deadlineEpochMs: number;
   statementTimeoutMs: number;
   lockTimeoutMs: number;
 }
+
+export type JobExecutionOutcome = 'succeeded' | 'failed' | 'lease_lost';
 
 export interface ClaimedJob {
   id: string;
@@ -29,10 +38,48 @@ export interface ClaimedJob {
 }
 
 const BACKOFF_MINUTES = [1, 5, 15, 60, 180];
+const MIN_TX_MS = 100;
 
 export function computeRetryDelayMinutes(attemptNumber: number): number {
   const idx = Math.max(0, Math.min(attemptNumber - 1, BACKOFF_MINUTES.length - 1));
   return BACKOFF_MINUTES[idx]!;
+}
+
+function getRemainingMs(budget?: JobExecutionBudget): number | null {
+  if (!budget) return null;
+  return budget.deadlineEpochMs - Date.now();
+}
+
+function assertBudget(budget: JobExecutionBudget | undefined, phase: string): void {
+  const rem = getRemainingMs(budget);
+  if (rem !== null && rem < MIN_TX_MS) {
+    throw new DeadlineExceededError(phase);
+  }
+}
+
+/**
+ * Applies recalculated PostgreSQL transaction-local statement_timeout and lock_timeout
+ * so slow or contended operations cancel cleanly inside PostgreSQL (zero uncancelled Promise.race).
+ */
+async function applyTxBudget(
+  client: import('pg').PoolClient,
+  budget: JobExecutionBudget | undefined,
+  phase: string
+): Promise<void> {
+  if (!budget) return;
+  const rem = budget.deadlineEpochMs - Date.now();
+  if (rem < MIN_TX_MS) {
+    throw new DeadlineExceededError(phase);
+  }
+  const stmtMs = Math.max(MIN_TX_MS, Math.min(budget.statementTimeoutMs, rem));
+  const lockMs = Math.max(MIN_TX_MS, Math.min(budget.lockTimeoutMs, stmtMs));
+  await client.query("SELECT set_config('statement_timeout', $1, true)", [`${stmtMs}ms`]);
+  await client.query("SELECT set_config('lock_timeout', $1, true)", [`${lockMs}ms`]);
+}
+
+function isPgCancelOrLockTimeout(err: unknown): boolean {
+  const code = (err as { code?: string })?.code;
+  return code === '57014' || code === '55P03' || err instanceof DeadlineExceededError;
 }
 
 /**
@@ -70,38 +117,68 @@ export async function getCurrentHourInTimezone(nowInstant: Date, timeZone = 'Asi
 
 /**
  * Enqueues missing daily 08:00 IST expiry_monitoring jobs (missed-job catch-up).
+ * Uses a SINGLE checked-out client with deadline-aware statement/lock timeouts (safe for pool size 1).
  */
-export async function enqueueMissingDailyJobs(nowInstant: Date = new Date()): Promise<number> {
-  const pool = getPool('worker');
-  // Uses narrow SECURITY DEFINER function so sgm_worker can schedule across gyms under FORCE RLS
-  const gymsRes = await pool.query('SELECT id, timezone FROM worker_list_gyms_for_scheduling()');
-  let enqueued = 0;
+export async function enqueueMissingDailyJobs(
+  nowInstant: Date = new Date(),
+  budget?: JobExecutionBudget
+): Promise<number> {
+  assertBudget(budget, 'enqueue_connect');
+  const client = await getPool('worker').connect();
+  let broken = false;
+  try {
+    await client.query('BEGIN');
+    await applyTxBudget(client, budget, 'enqueue_list_gyms');
 
-  for (const gym of gymsRes.rows) {
-    const tz = String(gym.timezone ?? 'Asia/Kolkata');
-    const businessDate = getBusinessDate(nowInstant, tz);
-    const hour = await getCurrentHourInTimezone(nowInstant, tz);
-    if (hour < 8) {
-      continue;
+    // Uses narrow SECURITY DEFINER function so sgm_worker can schedule across gyms under FORCE RLS
+    const gymsRes = await client.query('SELECT id, timezone FROM worker_list_gyms_for_scheduling()');
+    let enqueued = 0;
+
+    for (const gym of gymsRes.rows) {
+      await applyTxBudget(client, budget, 'enqueue_insert_job');
+      const tz = String(gym.timezone ?? 'Asia/Kolkata');
+      const businessDate = getBusinessDate(nowInstant, tz);
+      const hour = await getCurrentHourInTimezone(nowInstant, tz);
+      if (hour < 8) {
+        continue;
+      }
+      const idempotencyKey = `expiry_monitoring:${gym.id}:${businessDate}`;
+      const res = await client.query(
+        `INSERT INTO background_jobs (id, gym_id, job_type, business_date, idempotency_key, payload, status, run_after)
+         VALUES ($1, $2, 'expiry_monitoring', $3, $4, '{}'::jsonb, 'queued', NOW())
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [generateUuid(), gym.id, businessDate, idempotencyKey]
+      );
+      enqueued += res.rowCount ?? 0;
     }
-    const idempotencyKey = `expiry_monitoring:${gym.id}:${businessDate}`;
-    const res = await pool.query(
-      `INSERT INTO background_jobs (id, gym_id, job_type, business_date, idempotency_key, payload, status, run_after)
-       VALUES ($1, $2, 'expiry_monitoring', $3, $4, '{}'::jsonb, 'queued', NOW())
-       ON CONFLICT (idempotency_key) DO NOTHING`,
-      [generateUuid(), gym.id, businessDate, idempotencyKey]
-    );
-    enqueued += res.rowCount ?? 0;
-  }
 
-  return enqueued;
+    await client.query('COMMIT');
+    return enqueued;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      broken = true;
+    }
+    if (isPgCancelOrLockTimeout(err) && budget) {
+      throw new DeadlineExceededError('enqueue');
+    }
+    throw err;
+  } finally {
+    client.release(broken);
+  }
 }
 
-/** Claims a single job with a fresh lease_token UUID and monotonic fence_token. */
+/**
+ * Claims a single job with a fresh lease_token UUID and monotonic fence_token.
+ * Uses a SINGLE checked-out client with deadline-aware statement/lock timeouts.
+ */
 export async function claimNextJob(
   workerId: string,
-  filter?: { id?: string; gymId?: string; jobType?: ClaimedJob['job_type'] }
+  filter?: { id?: string; gymId?: string; jobType?: ClaimedJob['job_type'] },
+  budget?: JobExecutionBudget
 ): Promise<ClaimedJob | null> {
+  assertBudget(budget, 'claim_connect');
   const leaseToken = generateUuid();
   const params: unknown[] = [workerId, leaseToken];
   const extraClauses: string[] = [];
@@ -120,91 +197,103 @@ export async function claimNextJob(
   }
 
   const filterSql = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
+  const client = await getPool('worker').connect();
+  let broken = false;
+  try {
+    await client.query('BEGIN');
+    await applyTxBudget(client, budget, 'claim_next_job');
 
-  const res = await getPool('worker').query(
-    `WITH next_job AS (
-       SELECT id
-       FROM background_jobs
-       WHERE (
-         (status IN ('queued', 'retry_scheduled') AND run_after <= NOW())
-         OR (status = 'running' AND locked_until < NOW())
+    const res = await client.query(
+      `WITH next_job AS (
+         SELECT id
+         FROM background_jobs
+         WHERE (
+           (status IN ('queued', 'retry_scheduled') AND run_after <= NOW())
+           OR (status = 'running' AND locked_until < NOW())
+         )
+         ${filterSql}
+         ORDER BY run_after ASC, created_at ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED
        )
-       ${filterSql}
-       ORDER BY run_after ASC, created_at ASC
-       LIMIT 1
-       FOR UPDATE SKIP LOCKED
-     )
-     UPDATE background_jobs j
-     SET status       = 'running',
-         locked_by    = $1,
-         lease_token  = $2,
-         fence_token  = j.fence_token + 1,
-         locked_until = NOW() + INTERVAL '2 minutes',
-         attempts     = j.attempts + 1,
-         updated_at   = NOW()
-     FROM next_job
-     WHERE j.id = next_job.id
-     RETURNING j.id, j.gym_id, j.job_type, j.business_date, j.payload,
-               j.attempts, j.max_attempts, j.lease_token, j.fence_token`,
-    params
-  );
+       UPDATE background_jobs j
+       SET status       = 'running',
+           locked_by    = $1,
+           lease_token  = $2,
+           fence_token  = j.fence_token + 1,
+           locked_until = NOW() + INTERVAL '2 minutes',
+           attempts     = j.attempts + 1,
+           updated_at   = NOW()
+       FROM next_job
+       WHERE j.id = next_job.id
+       RETURNING j.id, j.gym_id, j.job_type, j.business_date, j.payload,
+                 j.attempts, j.max_attempts, j.lease_token, j.fence_token`,
+      params
+    );
+    await client.query('COMMIT');
 
-  const row = res.rows[0];
-  if (!row) return null;
-  return {
-    id: String(row.id),
-    gym_id: row.gym_id ? String(row.gym_id) : null,
-    job_type: row.job_type,
-    business_date: row.business_date ? String(row.business_date).slice(0, 10) : null,
-    payload: (row.payload ?? {}) as Record<string, unknown>,
-    attempts: Number(row.attempts),
-    max_attempts: Number(row.max_attempts),
-    lease_token: String(row.lease_token),
-    fence_token: String(row.fence_token),
-  };
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      gym_id: row.gym_id ? String(row.gym_id) : null,
+      job_type: row.job_type,
+      business_date: row.business_date ? String(row.business_date).slice(0, 10) : null,
+      payload: (row.payload ?? {}) as Record<string, unknown>,
+      attempts: Number(row.attempts),
+      max_attempts: Number(row.max_attempts),
+      lease_token: String(row.lease_token),
+      fence_token: String(row.fence_token),
+    };
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      broken = true;
+    }
+    if (isPgCancelOrLockTimeout(err) && budget) {
+      throw new DeadlineExceededError('claim');
+    }
+    throw err;
+  } finally {
+    client.release(broken);
+  }
 }
 
 /**
- * Executes a claimed job with strict lease fencing inside the SAME DB transaction
- * as all domain side effects. If the lease was lost, rolls back everything.
+ * Executes a claimed job using ONE SINGLE checked-out DB connection (safe even with
+ * DB_POOL_MAX_WORKER=1!). Job completion and `job_execution_logs` update commit
+ * atomically in the SAME transaction — preventing succeeded-job/running-log drift
+ * and never falsely reporting a committed job as failed.
  */
 export async function executeClaimedJob(
   job: ClaimedJob,
   workerId: string,
   nowInstant: Date = new Date(),
   budget?: JobExecutionBudget
-): Promise<void> {
+): Promise<JobExecutionOutcome> {
+  assertBudget(budget, 'execute_connect');
   const logId = generateUuid();
-  const pool = getPool('worker');
-  await pool.query(
-    `INSERT INTO job_execution_logs (id, job_id, attempt_number, fence_token, worker_id, started_at, outcome)
-     VALUES ($1, $2, $3, $4, $5, NOW(), 'running')`,
-    [logId, job.id, job.attempts, job.fence_token, workerId]
-  );
+  const client = await getPool('worker').connect();
+  let committed = false;
+  let broken = false;
 
-  const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Apply genuine PostgreSQL server-side statement & lock deadlines inside this transaction
-    // so slow or contended operations are cancelled cleanly & rolled back (never orphaned Promise.race).
-    if (budget) {
-      const remMs = Math.max(250, budget.deadlineEpochMs - Date.now());
-      const stmtMs = Math.max(250, Math.min(budget.statementTimeoutMs, remMs));
-      const lockMs = Math.max(250, Math.min(budget.lockTimeoutMs, stmtMs));
-      await client.query(`SELECT set_config('statement_timeout', $1, true)`, [`${stmtMs}ms`]);
-      await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockMs}ms`]);
-    }
+    await applyTxBudget(client, budget, 'execute_start');
+
     if (job.gym_id) {
       await client.query("SELECT set_config('app.current_gym_id', $1, true)", [job.gym_id]);
     }
 
     let metrics: Record<string, unknown> = {};
-
     if (job.job_type === 'expiry_monitoring' && job.gym_id && job.business_date) {
-      metrics = await runExpiryMonitoringTx(client, job.gym_id, job.business_date, nowInstant);
+      metrics = await runExpiryMonitoringTx(client, job.gym_id, job.business_date, nowInstant, budget);
     } else if (job.job_type === 'daily_business_summary' && job.gym_id && job.business_date) {
+      await applyTxBudget(client, budget, 'daily_business_summary');
       metrics = await runDailySummaryTx(client, job.gym_id, job.business_date, nowInstant);
     } else if (job.job_type === 'session_cleanup') {
+      await applyTxBudget(client, budget, 'session_cleanup');
       const del = await client.query('SELECT worker_cleanup_expired_sessions() AS deleted_sessions');
       metrics = { deleted_sessions: Number(del.rows[0]?.deleted_sessions ?? 0) };
     }
@@ -229,43 +318,76 @@ export async function executeClaimedJob(
       throw new LeaseLostError(job.id);
     }
 
-    await client.query('COMMIT');
-    await pool.query(
-      `UPDATE job_execution_logs SET finished_at = NOW(), outcome = 'succeeded', metrics = $2::jsonb WHERE id = $1`,
-      [logId, JSON.stringify(metrics)]
+    // Record succeeded execution log atomically inside the SAME transaction (no nested pool acquisition!)
+    await client.query(
+      `INSERT INTO job_execution_logs (id, job_id, attempt_number, fence_token, worker_id, started_at, finished_at, outcome, metrics)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), 'succeeded', $6::jsonb)`,
+      [logId, job.id, job.attempts, job.fence_token, workerId, JSON.stringify(metrics)]
     );
+
+    await client.query('COMMIT');
+    committed = true;
+    return 'succeeded';
   } catch (err) {
-    await client.query('ROLLBACK');
-    if (err instanceof LeaseLostError) {
-      await pool.query(
-        `UPDATE job_execution_logs SET finished_at = NOW(), outcome = 'lease_lost', error_message = $2 WHERE id = $1`,
-        [logId, err.message]
-      );
-      return;
+    // Once COMMIT succeeded, never mark the job as failed!
+    if (committed) {
+      return 'succeeded';
     }
 
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      broken = true;
+      return err instanceof LeaseLostError ? 'lease_lost' : 'failed';
+    }
+
+    const isLeaseLost = err instanceof LeaseLostError;
     const message = err instanceof Error ? err.message : String(err);
     const terminal = job.attempts >= job.max_attempts;
     const delayMins = computeRetryDelayMinutes(job.attempts);
 
-    await pool.query(
-      `UPDATE background_jobs
-       SET status = $4,
-           run_after = CASE WHEN $4 = 'retry_scheduled' THEN NOW() + ($5 || ' minutes')::interval ELSE run_after END,
-           locked_by = NULL,
-           lease_token = NULL,
-           locked_until = NULL,
-           last_error = $6,
-           updated_at = NOW()
-       WHERE id = $1 AND status = 'running' AND lease_token = $2 AND fence_token = $3`,
-      [job.id, job.lease_token, job.fence_token, terminal ? 'failed_terminal' : 'retry_scheduled', delayMins, message]
-    );
-    await pool.query(
-      `UPDATE job_execution_logs SET finished_at = NOW(), outcome = 'failed', error_message = $2 WHERE id = $1`,
-      [logId, message]
-    );
+    // Record failure/retry or lease_lost using the SAME single checked-out client (bounded short timeout)
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('statement_timeout', '1500ms', true)");
+      await client.query("SELECT set_config('lock_timeout', '1000ms', true)");
+
+      if (!isLeaseLost) {
+        await client.query(
+          `UPDATE background_jobs
+           SET status = $4,
+               run_after = CASE WHEN $4 = 'retry_scheduled' THEN NOW() + ($5 || ' minutes')::interval ELSE run_after END,
+               locked_by = NULL,
+               lease_token = NULL,
+               locked_until = NULL,
+               last_error = $6,
+               updated_at = NOW()
+           WHERE id = $1 AND status = 'running' AND lease_token = $2 AND fence_token = $3`,
+          [job.id, job.lease_token, job.fence_token, terminal ? 'failed_terminal' : 'retry_scheduled', delayMins, message]
+        );
+      }
+
+      await client.query(
+        `INSERT INTO job_execution_logs (id, job_id, attempt_number, fence_token, worker_id, started_at, finished_at, outcome, error_message)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), $6, $7)
+         ON CONFLICT (id) DO UPDATE SET
+           finished_at = NOW(),
+           outcome = EXCLUDED.outcome,
+           error_message = EXCLUDED.error_message`,
+        [logId, job.id, job.attempts, job.fence_token, workerId, isLeaseLost ? 'lease_lost' : 'failed', message]
+      );
+      await client.query('COMMIT');
+    } catch {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        broken = true;
+      }
+    }
+
+    return isLeaseLost ? 'lease_lost' : 'failed';
   } finally {
-    client.release();
+    client.release(broken);
   }
 }
 
@@ -273,12 +395,15 @@ async function runExpiryMonitoringTx(
   client: import('pg').PoolClient,
   gymId: string,
   businessDate: string,
-  nowInstant: Date
+  nowInstant: Date,
+  budget?: JobExecutionBudget
 ) {
+  await applyTxBudget(client, budget, 'expiry_load_gym');
   const gymRes = await client.query('SELECT name, timezone, expiring_window_days FROM gyms WHERE id = $1', [gymId]);
   const gym = gymRes.rows[0]!;
   const expiringWindowDays = Number(gym.expiring_window_days);
 
+  await applyTxBudget(client, budget, 'expiry_load_memberships');
   const memRes = await client.query(
     `SELECT ms.id, ms.member_id, ms.plan_name_snapshot, ms.start_date, ms.end_date, ms.status,
             m.full_name, m.is_archived,
@@ -295,6 +420,9 @@ async function runExpiryMonitoringTx(
   let remindersCreated = 0;
 
   for (const row of memRes.rows) {
+    // Recalculate remaining time inside the membership processing loop
+    await applyTxBudget(client, budget, 'expiry_process_member');
+
     const startDate = String(row.start_date).slice(0, 10);
     const endDate = String(row.end_date).slice(0, 10);
     const hasSuccessor = Boolean(row.has_successor);
@@ -358,6 +486,7 @@ async function runExpiryMonitoringTx(
   }
 
   // Chain Workflow 4 (daily_business_summary) for the same gym & business date
+  await applyTxBudget(client, budget, 'expiry_chain_summary');
   const captureMode = classifyReportCaptureMode(businessDate, nowInstant, String(gym.timezone));
   await client.query(
     `INSERT INTO background_jobs (id, gym_id, job_type, business_date, idempotency_key, payload, status, run_after)

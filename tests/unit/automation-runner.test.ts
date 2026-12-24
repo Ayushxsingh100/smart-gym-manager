@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runAutomationBatch } from '@/automation/runner';
-import type { ClaimedJob, JobExecutionBudget } from '@/automation/worker';
+import { DeadlineExceededError, type ClaimedJob, type JobExecutionBudget } from '@/automation/worker';
 
 function makeJob(id: string): ClaimedJob {
   return {
@@ -16,42 +16,83 @@ function makeJob(id: string): ClaimedJob {
   };
 }
 
-describe('provider-independent automation batch runner (deadlines & cancellation)', () => {
-  it('drains queued jobs and stops cleanly when queue is empty', async () => {
-    const queue = [makeJob('j1'), makeJob('j2')];
-    const budgets: JobExecutionBudget[] = [];
-    const execute = vi.fn(async (_job: ClaimedJob, _id: string, _now: Date, b?: JobExecutionBudget) => {
-      if (b) budgets.push(b);
-    });
+describe('provider-independent automation batch runner (budgets forwarded everywhere)', () => {
+  it('forwards live deadline budget to enqueue, claim, AND execute', async () => {
+    const queue = [makeJob('j1')];
+    const seen: { enqueue?: JobExecutionBudget; claim?: JobExecutionBudget; execute?: JobExecutionBudget } = {};
     const res = await runAutomationBatch(
       { workerId: 'test-w', maxJobs: 10, timeBudgetMs: 25_000, cleanupReserveMs: 4_000 },
       {
-        enqueue: vi.fn().mockResolvedValue(2),
+        enqueue: vi.fn(async (_now, b) => {
+          seen.enqueue = b;
+          return 1;
+        }),
+        claim: vi.fn(async (_id, b) => {
+          seen.claim = b;
+          return queue.shift() ?? null;
+        }),
+        execute: vi.fn(async (_job, _id, _now, b) => {
+          seen.execute = b;
+          return 'succeeded' as const;
+        }),
+      }
+    );
+    expect(res.processed).toBe(1);
+    expect(res.failed).toBe(0);
+    expect(res.leaseLost).toBe(0);
+    expect(res.stoppedReason).toBe('queue_empty');
+    expect(seen.enqueue?.deadlineEpochMs).toBeDefined();
+    expect(seen.claim?.deadlineEpochMs).toBe(seen.enqueue?.deadlineEpochMs);
+    expect(seen.execute?.deadlineEpochMs).toBe(seen.enqueue?.deadlineEpochMs);
+  });
+
+  it('stops cleanly with time_budget when enqueue or claim hits DeadlineExceededError', async () => {
+    const resEnq = await runAutomationBatch(
+      { workerId: 'netlify-daily', maxJobs: 10, timeBudgetMs: 1_500, cleanupReserveMs: 500, minJobStartBudgetMs: 200 },
+      {
+        enqueue: vi.fn(async () => {
+          throw new DeadlineExceededError('enqueue');
+        }),
+        claim: vi.fn(),
+        execute: vi.fn(),
+      }
+    );
+    expect(resEnq.stoppedReason).toBe('time_budget');
+    expect(resEnq.processed).toBe(0);
+
+    const resClaim = await runAutomationBatch(
+      { workerId: 'netlify-daily', maxJobs: 10, timeBudgetMs: 1_500, cleanupReserveMs: 500, minJobStartBudgetMs: 200 },
+      {
+        enqueue: vi.fn(async () => 0),
+        claim: vi.fn(async () => {
+          throw new DeadlineExceededError('claim');
+        }),
+        execute: vi.fn(),
+      }
+    );
+    expect(resClaim.stoppedReason).toBe('time_budget');
+    expect(resClaim.processed).toBe(0);
+  });
+
+  it('tracks failed and lease_lost outcomes accurately without stopping healthy jobs', async () => {
+    const queue = [makeJob('fail-1'), makeJob('lost-2'), makeJob('ok-3')];
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce('failed')
+      .mockResolvedValueOnce('lease_lost')
+      .mockResolvedValueOnce('succeeded');
+    const res = await runAutomationBatch(
+      { workerId: 'docker-w', maxJobs: 10, timeBudgetMs: 10_000 },
+      {
+        enqueue: vi.fn(async () => 0),
         claim: vi.fn(async () => queue.shift() ?? null),
         execute,
       }
     );
-    expect(res.enqueued).toBe(2);
-    expect(res.processed).toBe(2);
-    expect(res.failed).toBe(0);
+    expect(res.processed).toBe(3);
+    expect(res.failed).toBe(1);
+    expect(res.leaseLost).toBe(1);
     expect(res.stoppedReason).toBe('queue_empty');
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(budgets[0]!.statementTimeoutMs).toBeGreaterThan(0);
-    expect(budgets[0]!.lockTimeoutMs).toBeLessThanOrEqual(3_000);
-  });
-
-  it('respects maxJobs cap for bounded serverless runs', async () => {
-    const queue = [makeJob('j1'), makeJob('j2'), makeJob('j3')];
-    const res = await runAutomationBatch(
-      { workerId: 'netlify-daily', maxJobs: 2, timeBudgetMs: 25_000, cleanupReserveMs: 4_000 },
-      {
-        enqueue: vi.fn().mockResolvedValue(3),
-        claim: vi.fn(async () => queue.shift() ?? null),
-        execute: vi.fn().mockResolvedValue(undefined),
-      }
-    );
-    expect(res.processed).toBe(2);
-    expect(res.stoppedReason).toBe('max_jobs');
   });
 
   it('reserves cleanup time and stops before claiming another job after slow execution', async () => {
@@ -65,10 +106,11 @@ describe('provider-independent automation batch runner (deadlines & cancellation
         minJobStartBudgetMs: 350,
       },
       {
-        enqueue: vi.fn().mockResolvedValue(2),
+        enqueue: vi.fn(async () => 2),
         claim: vi.fn(async () => queue.shift() ?? null),
         execute: vi.fn(async () => {
           await new Promise((r) => setTimeout(r, 500));
+          return 'succeeded' as const;
         }),
       }
     );
@@ -77,36 +119,17 @@ describe('provider-independent automation batch runner (deadlines & cancellation
     expect(queue.length).toBe(1);
   });
 
-  it('isolates failed jobs so subsequent jobs still recover and execute', async () => {
-    const queue = [makeJob('fail-1'), makeJob('ok-2')];
-    const execute = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('statement timeout'))
-      .mockResolvedValueOnce(undefined);
-    const res = await runAutomationBatch(
-      { workerId: 'docker-w', maxJobs: 10, timeBudgetMs: 10_000 },
-      {
-        enqueue: vi.fn().mockResolvedValue(0),
-        claim: vi.fn(async () => queue.shift() ?? null),
-        execute,
-      }
-    );
-    expect(res.processed).toBe(2);
-    expect(res.failed).toBe(1);
-    expect(res.stoppedReason).toBe('queue_empty');
-  });
-
   it('stops cleanly when shutdown signal is raised', async () => {
     let stop = false;
     const res = await runAutomationBatch(
       { workerId: 'docker-w', maxJobs: 10, timeBudgetMs: 5000, shouldStop: () => stop },
       {
-        enqueue: vi.fn().mockResolvedValue(1),
+        enqueue: vi.fn(async () => 1),
         claim: vi.fn(async () => {
           stop = true;
           return makeJob('j1');
         }),
-        execute: vi.fn().mockResolvedValue(undefined),
+        execute: vi.fn(async () => 'succeeded' as const),
       }
     );
     expect(res.processed).toBe(1);

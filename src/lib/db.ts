@@ -4,7 +4,7 @@ import { Pool, types, type PoolClient, type PoolConfig } from 'pg';
 // strings instead of JS Date objects in local timezone (prevents UTC off-by-one shifts).
 types.setTypeParser(1082, (val: string) => val);
 
-export type DbRoleName = 'app' | 'auth' | 'worker' | 'provision' | 'migrator';
+export type DbRoleName = 'app' | 'auth' | 'worker' | 'provision' | 'migrator' | 'admin';
 
 const pools: Partial<Record<DbRoleName, Pool>> = {};
 
@@ -20,10 +20,10 @@ function getEnvKey(role: DbRoleName): string {
       return 'DATABASE_URL_PROVISION';
     case 'migrator':
       return 'DATABASE_URL_MIGRATOR';
+    case 'admin':
+      return 'DATABASE_URL_ADMIN';
   }
 }
-
-const SSL_QUERY_PARAMS = ['sslmode', 'uselibpqcompat', 'sslcert', 'sslkey', 'sslrootcert'] as const;
 
 function isLocalHostname(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -39,56 +39,112 @@ function isLocalHostname(hostname: string): boolean {
   );
 }
 
-/**
- * Strips SSL-related query parameters from a PostgreSQL connection URL so
- * `pg-connection-string` cannot silently override our explicit verified `ssl` config
- * (e.g., `?uselibpqcompat=true&sslmode=require` overriding `rejectUnauthorized: true`).
- */
-export function stripSslQueryParams(connectionString: string): {
-  sanitizedUrl: string;
-  urlSslMode: string;
-  urlUsesLibpqCompat: boolean;
-  hostname: string;
-} {
-  let urlSslMode = '';
-  let urlUsesLibpqCompat = false;
-  let hostname = '';
-  let sanitizedUrl = connectionString;
+const SSL_PARAM_PATTERN = /^(ssl|sslmode|sslcert|sslkey|sslrootcert|sslcrl|uselibpqcompat)$/i;
 
+/**
+ * Explicitly parses a PostgreSQL DSN into structured fields without passing
+ * `connectionString` to `pg` (so `pg-connection-string` can NEVER silently override
+ * `ssl` via `ssl=false`, `ssl=0`, `uselibpqcompat=true`, duplicates, or URL-encoded keys).
+ *
+ * Preserves benign provider options (e.g., Neon `options=endpoint=...`, `application_name`).
+ */
+export function parsePostgresDsn(connectionString: string): {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  options?: string;
+  application_name?: string;
+  sslDisabledByUrl: boolean;
+  sslRequestedByUrl: boolean;
+} {
+  let parsed: URL;
   try {
-    const parsed = new URL(connectionString);
-    hostname = parsed.hostname;
-    urlSslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
-    urlUsesLibpqCompat = (parsed.searchParams.get('uselibpqcompat') ?? '').toLowerCase() === 'true';
-    for (const key of SSL_QUERY_PARAMS) {
-      parsed.searchParams.delete(key);
-    }
-    sanitizedUrl = parsed.toString();
+    parsed = new URL(connectionString);
   } catch {
-    // Caller validation surfaces malformed DSNs safely without logging credentials
+    throw new Error('Invalid PostgreSQL connection URL format.');
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error('Unsupported database URL protocol (expected postgres:// or postgresql://).');
   }
 
-  return { sanitizedUrl, urlSslMode, urlUsesLibpqCompat, hostname };
+  let sslDisabledByUrl = false;
+  let sslRequestedByUrl = false;
+  let options: string | undefined;
+  let application_name: string | undefined;
+
+  for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+    let key = rawKey;
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      // keep rawKey
+    }
+    const lowerKey = key.trim().toLowerCase();
+    const lowerVal = rawVal.trim().toLowerCase();
+
+    if (SSL_PARAM_PATTERN.test(lowerKey)) {
+      if (lowerKey === 'ssl' && (lowerVal === 'false' || lowerVal === '0' || lowerVal === 'no' || lowerVal === 'off')) {
+        sslDisabledByUrl = true;
+      } else if (lowerKey === 'sslmode' && lowerVal === 'disable') {
+        sslDisabledByUrl = true;
+      } else if (
+        lowerKey === 'sslmode' &&
+        (lowerVal === 'require' || lowerVal === 'verify-ca' || lowerVal === 'verify-full' || lowerVal === 'prefer')
+      ) {
+        sslRequestedByUrl = true;
+      } else if (lowerKey === 'ssl' && (lowerVal === 'true' || lowerVal === '1' || lowerVal === 'yes' || lowerVal === 'on')) {
+        sslRequestedByUrl = true;
+      }
+      continue;
+    }
+
+    if (lowerKey === 'options' && rawVal.trim()) {
+      options = rawVal;
+    } else if (lowerKey === 'application_name' && rawVal.trim()) {
+      application_name = rawVal;
+    }
+  }
+
+  const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+  if (!database) {
+    throw new Error('PostgreSQL connection URL is missing a database name.');
+  }
+
+  return {
+    host: parsed.hostname,
+    port: parsed.port ? Number.parseInt(parsed.port, 10) : 5432,
+    database,
+    user: decodeURIComponent(parsed.username),
+    password: decodeURIComponent(parsed.password),
+    ...(options ? { options } : {}),
+    ...(application_name ? { application_name } : {}),
+    sslDisabledByUrl,
+    sslRequestedByUrl,
+  };
 }
 
 /**
  * Determines provider-independent, fail-closed TLS configuration for PostgreSQL.
  * Supports Neon, AWS RDS, OCI self-managed PostgreSQL, Docker, and localhost.
- * Rejects insecure TLS configurations on cloud deployments or remote hosts.
+ * Rejects ANY attempt to disable TLS or certificate verification on cloud/remote prod hosts.
  */
 export function resolveSslConfig(
   connectionString: string,
   env: Record<string, string | undefined> = process.env
 ): PoolConfig['ssl'] {
-  const { urlSslMode, hostname } = stripSslQueryParams(connectionString);
+  const dsn = parsePostgresDsn(connectionString);
   const explicit = (env.DATABASE_SSL ?? '').trim().toLowerCase();
   const allowInsecure = (env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase() === 'false';
   const isCloud = env.NETLIFY === 'true' || env.SERVERLESS === 'true';
-  const isRemoteHost = Boolean(hostname && !isLocalHostname(hostname));
+  const isRemoteHost = Boolean(dsn.host && !isLocalHostname(dsn.host));
 
-  // Reject explicit insecure TLS disable on cloud/serverless or remote production hosts
   const disablingTls =
-    explicit === 'false' || explicit === 'disable' || explicit === 'off' || urlSslMode === 'disable';
+    explicit === 'false' ||
+    explicit === 'disable' ||
+    explicit === 'off' ||
+    dsn.sslDisabledByUrl;
 
   if (disablingTls) {
     if (isCloud || (env.NODE_ENV === 'production' && isRemoteHost)) {
@@ -103,10 +159,7 @@ export function resolveSslConfig(
     explicit === 'true' ||
     explicit === 'require' ||
     explicit === 'verify-full' ||
-    urlSslMode === 'require' ||
-    urlSslMode === 'verify-ca' ||
-    urlSslMode === 'verify-full' ||
-    urlSslMode === 'prefer';
+    dsn.sslRequestedByUrl;
 
   if (!shouldEnable) {
     return undefined;
@@ -125,7 +178,7 @@ export function resolveSslConfig(
 
 /**
  * Computes safe pool max size per role.
- * Serverless runtimes (e.g., Netlify Functions) default to smaller pools (max 2)
+ * Serverless runtimes (e.g., Netlify Functions) default to smaller pools (max 2 app, 1 others)
  * to avoid exhausting managed PostgreSQL / PgBouncer connections under concurrency.
  */
 export function resolvePoolMax(
@@ -138,6 +191,7 @@ export function resolvePoolMax(
     worker: 'DB_POOL_MAX_WORKER',
     provision: 'DB_POOL_MAX_PROVISION',
     migrator: 'DB_POOL_MAX_MIGRATOR',
+    admin: 'DB_POOL_MAX_ADMIN',
   };
   const override = Number.parseInt(env[roleEnvMap[role]] ?? '', 10);
   if (Number.isInteger(override) && override >= 1 && override <= 50) {
@@ -147,23 +201,36 @@ export function resolvePoolMax(
   if (isServerless) {
     return role === 'app' ? 2 : 1;
   }
-  return role === 'app' ? 10 : 4;
+  return role === 'app' ? 10 : role === 'admin' ? 1 : 4;
 }
 
+/**
+ * Builds an explicit PoolConfig WITHOUT `connectionString`, preventing `pg` from
+ * re-parsing URL query parameters to override verified TLS settings.
+ */
 export function buildPoolConfig(
   role: DbRoleName,
   connectionString: string,
   env: Record<string, string | undefined> = process.env,
-  overrides: { connectionTimeoutMillis?: number; statementTimeoutMs?: number } = {}
+  overrides: { connectionTimeoutMillis?: number; statementTimeoutMs?: number; queryTimeoutMs?: number } = {}
 ): PoolConfig {
-  const { sanitizedUrl } = stripSslQueryParams(connectionString);
+  const dsn = parsePostgresDsn(connectionString);
   const ssl = resolveSslConfig(connectionString, env);
+  const isServerless = env.NETLIFY === 'true' || env.SERVERLESS === 'true';
+
   return {
-    connectionString: sanitizedUrl,
+    host: dsn.host,
+    port: dsn.port,
+    database: dsn.database,
+    user: dsn.user,
+    password: dsn.password,
+    ...(dsn.options ? { options: dsn.options } : {}),
+    ...(dsn.application_name ? { application_name: dsn.application_name } : {}),
     max: resolvePoolMax(role, env),
-    idleTimeoutMillis: env.NETLIFY === 'true' || env.SERVERLESS === 'true' ? 10_000 : 30_000,
-    connectionTimeoutMillis: overrides.connectionTimeoutMillis ?? 8_000,
+    idleTimeoutMillis: isServerless ? 10_000 : 30_000,
+    connectionTimeoutMillis: overrides.connectionTimeoutMillis ?? (isServerless ? 5_000 : 8_000),
     ...(overrides.statementTimeoutMs ? { statement_timeout: overrides.statementTimeoutMs } : {}),
+    ...(overrides.queryTimeoutMs ? { query_timeout: overrides.queryTimeoutMs } : {}),
     ...(ssl !== undefined ? { ssl } : {}),
   };
 }

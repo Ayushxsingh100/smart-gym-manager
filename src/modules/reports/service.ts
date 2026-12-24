@@ -17,6 +17,7 @@ export async function getLiveDashboard(gymId: string, opts: { fromDate?: string;
 
     const statusRes = await client.query(
       `SELECT
+         COUNT(*) FILTER (WHERE v.effective_status = 'active')::int AS pure_active_members,
          COUNT(*) FILTER (WHERE v.effective_status IN ('active', 'expiring'))::int AS active_members,
          COUNT(*) FILTER (WHERE v.effective_status = 'scheduled')::int AS scheduled_members,
          COUNT(*) FILTER (WHERE v.effective_status = 'expiring')::int AS expiring_members,
@@ -27,14 +28,17 @@ export async function getLiveDashboard(gymId: string, opts: { fromDate?: string;
       [gymId]
     );
 
-    // Strictly distinguish new collections vs. opening balances vs. reversals
+    // Strictly distinguish new collections vs. NET opening balances vs. reversals
     const moneyRes = await client.query(
       `SELECT
          COALESCE(SUM(p.amount_paise) FILTER (
            WHERE p.entry_type = 'manual_payment'
               OR (p.entry_type = 'reversal' AND orig.entry_type = 'manual_payment')
          ), 0) AS net_collections_paise,
-         COALESCE(SUM(p.amount_paise) FILTER (WHERE p.entry_type = 'opening_balance'), 0) AS opening_balances_paise,
+         COALESCE(SUM(p.amount_paise) FILTER (
+           WHERE p.entry_type = 'opening_balance'
+              OR (p.entry_type = 'reversal' AND orig.entry_type = 'opening_balance')
+         ), 0) AS opening_balances_paise,
          COALESCE(SUM(p.amount_paise) FILTER (WHERE p.entry_type = 'reversal' AND orig.entry_type = 'manual_payment'), 0) AS manual_reversals_paise
        FROM payment_records p
        LEFT JOIN payment_records orig ON orig.gym_id = p.gym_id AND orig.id = p.reverses_payment_id
@@ -64,6 +68,7 @@ export async function getLiveDashboard(gymId: string, opts: { fromDate?: string;
       currencyCode: String(gym.currency_code),
       dataMode: 'live' as const,
       totalMembers: Number(memberCountRes.rows[0]!.total),
+      pureActiveMembers: Number(statusRes.rows[0]!.pure_active_members),
       activeMembers: Number(statusRes.rows[0]!.active_members),
       scheduledMembers: Number(statusRes.rows[0]!.scheduled_members),
       expiringMembers: Number(statusRes.rows[0]!.expiring_members),
@@ -144,6 +149,8 @@ export async function getMonthlyCollectionReport(gymId: string, yearMonth?: stri
         cur.totalPaise += amt;
         planTotals.set(pName, cur);
       } else if (r.entry_type === 'opening_balance') {
+        openingBalances += amt;
+      } else if (r.entry_type === 'reversal' && r.reversed_entry_type === 'opening_balance') {
         openingBalances += amt;
       } else if (r.entry_type === 'reversal' && r.reversed_entry_type === 'manual_payment') {
         netCollections += amt;
