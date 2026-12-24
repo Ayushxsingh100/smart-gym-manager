@@ -28,7 +28,16 @@ export async function GET(request: NextRequest) {
       ])
     );
   } else if (type === 'renewals') {
-    const report = await getRenewalReport(session.gymId);
+    const monthParam = request.nextUrl.searchParams.get('month');
+    let fromDate = request.nextUrl.searchParams.get('fromDate') ?? undefined;
+    let toDate = request.nextUrl.searchParams.get('toDate') ?? undefined;
+    if (monthParam && /^\d{4}-\d{2}$/.test(monthParam) && (!fromDate || !toDate)) {
+      const [y, m] = monthParam.split('-').map(Number);
+      const lastDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 28;
+      fromDate = `${monthParam}-01`;
+      toDate = `${monthParam}-${String(lastDay).padStart(2, '0')}`;
+    }
+    const report = await getRenewalReport(session.gymId, { fromDate, toDate });
     filename = `renewals-${report.fromDate}-to-${report.toDate}.csv`;
     csv = buildCsvDocument(
       ['Member', 'Plan', 'Type', 'Start Date', 'End Date', 'Status', 'Fee Due', 'Fee Paid', 'Deferred Approved', 'Deferred Note'],

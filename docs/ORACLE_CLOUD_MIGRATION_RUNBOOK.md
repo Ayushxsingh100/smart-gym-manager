@@ -1,28 +1,28 @@
 # Oracle Cloud Infrastructure (OCI) Migration Runbook
 
-**Goal:** Migrate GymNiti from Neon + Netlify to an Oracle Cloud VM running Docker Compose (`postgres` + `web` + `worker` + `caddy`) with **zero code rewrite, zero customer account loss, zero financial ledger drift, and safe rollback.**
+**Goal:** Migrate GymNiti from Neon + Netlify to an Oracle Cloud VM running Docker Compose (`postgres` + `web` + `worker` + `caddy`) with **zero code rewrite, zero dual-write split-brain, zero customer account loss, zero financial ledger drift, and safe rollback.**
 
 ---
 
 ## Pre-Migration Verification (OCI Always Free Rules, Verified 2026-12-23)
-- **Compute:** Ampere A1 Flex (`ARM64`, up to **2 OCPUs / 12 GB RAM**) or AMD `E2.1.Micro` (2× 1 GB RAM — tight for Next.js + PG; **prefer ARM64 A1 Flex**).
+- **Compute:** Ampere A1 Flex (`ARM64`, up to **2 OCPUs / 12 GB RAM**) or AMD `E2.1.Micro` (2× 1 GB RAM — prefer ARM64 A1 Flex).
 - **Storage:** 200 GB combined boot/block volume + 5 backups.
 - **Egress:** 10 TB/month.
 - **Card Requirement:** Credit/debit card required for identity verification ($0 if strictly inside Always Free).
-- **Capacity Risk:** Popular regions frequently throw *Out of Host Capacity* for A1 Flex — retry or choose another availability domain before scheduling cutover.
-- **Idle Reclamation:** Instances with 95th-pctl CPU, network, AND memory (A1) ALL < 20% for 7 consecutive days may be reclaimed. Keep real monitoring & backups active and verify utilization.
+- **Capacity Risk:** Popular regions frequently hit *Out of Host Capacity* for A1 Flex — retry or choose another AD before scheduling cutover.
+- **Idle Reclamation:** Instances with 95th-pctl CPU, network, AND memory (A1) ALL < 20% for 7 consecutive days may be reclaimed.
 
 ---
 
-## 18-Step Zero-Loss Migration Procedure
+## 18-Step Zero-Loss Maintenance/Read-Only Cutover Procedure
 
-### 1. Qualify OCI Account & Home Region
-- Create/verify tenancy, set budget alert at **₹1 / $0.01** so any accidental paid resource alerts immediately.
+### 1. Qualify OCI Account & Budget Alert
+- Create/verify tenancy and set a budget alert at **₹1 / $0.01** so any accidental paid resource alerts immediately.
 
 ### 2. Provision & Harden the VM
 - Launch Ubuntu 24.04 LTS (`ARM64` `VM.Standard.A1.Flex`, 2 OCPU / 12 GB RAM, 50 GB boot volume).
-- SSH key authentication only (disable password SSH login).
-- Configure OCI VCN Security List + `ufw`: allow **22 (SSH, restricted IP), 80 (HTTP), 443 (HTTPS)** ONLY. **Never expose port 5432 publicly!**
+- SSH key auth only (disable password SSH).
+- OCI VCN Security List + `ufw`: allow **22 (SSH, restricted IP), 80, 443** ONLY. **Never expose port 5432 publicly!**
 
 ### 3. Install Docker Engine & Compose Plugin
 ```bash
@@ -38,7 +38,7 @@ cd gymniti
 cp .env.example .env
 chmod 600 .env
 # Populate real strong passwords, DOMAIN_NAME, APP_BASE_URL=https://<domain>
-# Keep DATABASE_SSL=false for internal Docker network (postgres -> web/worker)
+# Keep DATABASE_SSL=false ONLY for internal Docker network (postgres -> web/worker)
 # Keep INTEGRATION_ENABLED=false
 ```
 
@@ -47,34 +47,65 @@ chmod 600 .env
 docker compose up -d postgres
 docker compose ps   # wait until healthy
 ```
+*(Port 5432 stays strictly inside the private Docker `internal` bridge network!)*
 
-### 6. Pause Automation on Netlify (Prevent Duplicate Worker Execution!)
-- Temporarily disable Netlify scheduled functions (or remove `DATABASE_URL_WORKER` from Netlify during the cutover window).
+### 6. Enter Maintenance / Read-Only Mode on Source (Prevent Split-Brain Dual Writes!)
+Before taking the final backup:
+1. Disable Netlify scheduled functions (remove `DATABASE_URL_WORKER` on Netlify).
+2. Switch Neon source database to **read-only** and terminate active writer sessions:
+   ```sql
+   -- Run as neondb_owner via Neon DIRECT connection
+   ALTER DATABASE neondb SET default_transaction_read_only = on;
+   SELECT pg_terminate_backend(pid)
+   FROM pg_stat_activity
+   WHERE datname = current_database()
+     AND usename IN ('sgm_app', 'sgm_worker', 'sgm_provision')
+     AND pid <> pg_backend_pid();
+   ```
+   *(All subsequent writes to Neon fail closed immediately — zero risk of writing to two databases!)*
 
-### 7. Take Final Full-Fidelity Backup from Neon
+### 7. Take Final Encrypted Full-Fidelity Backup from Neon
 ```bash
-# Use Neon DIRECT connection URL (NOT -pooler!)
 export DATABASE_URL_ADMIN="postgresql://neondb_owner:<pw>@ep-xxxx.aws.neon.tech/neondb?sslmode=require"
+export BACKUP_AGE_RECIPIENT="age1..."
+export BACKUP_REQUIRE_ENCRYPTION=true
 ./scripts/backup-db.sh ./backups 30
 ```
 Record pre-cutover ledger totals from Neon (`payment_records` by `entry_type`, row counts).
 
-### 8–10. Bootstrap Roles, Restore Archive & Finalize on OCI PostgreSQL
+### 8–10. Restore Into OCI PostgreSQL Inside Docker Networking (No Host Port 5432 Needed!)
 ```bash
-export DATABASE_URL_ADMIN="postgresql://postgres:<oci_pg_pw>@127.0.0.1:5432/smart_gym_manager"
-# Note: temporarily expose 127.0.0.1:5432 or run via docker compose exec
-ALLOW_PRODUCTION_RESTORE=YES ./scripts/restore-db.sh ./backups/gymniti_*.dump smart_gym_manager
-```
-This executes: `db:bootstrap` → `pg_restore` (preserving ownership, grants, RLS!) → `db:finalize` → `db:verify`.
+# Copy backup into the postgres container or pipe via docker compose exec
+docker compose exec -T postgres psql -U postgres -d smart_gym_manager -c "SELECT current_database();"
 
-### 11. Compare Restored Records & Ledger Totals
-- Confirm `npm run db:verify` reports **`ALL CHECKS PASSED`** and exact `payment_records` sums match Neon identically.
+# Option A (recommended): Run bootstrap + restore + finalize + verify on the Docker internal network
+docker run --rm --network gymniti_internal \
+  -v "$(pwd):/work" -w /work \
+  -e DATABASE_URL_ADMIN="postgresql://postgres:<oci_pg_pw>@postgres:5432/smart_gym_manager" \
+  -e DATABASE_URL_MIGRATOR="postgresql://sgm_migrator:<mig_pw>@postgres:5432/smart_gym_manager" \
+  -e SGM_MIGRATOR_PASSWORD="<mig_pw>" \
+  -e SGM_APP_PASSWORD="<app_pw>" \
+  -e SGM_AUTH_PASSWORD="<auth_pw>" \
+  -e SGM_WORKER_PASSWORD="<wrk_pw>" \
+  -e SGM_PROVISION_PASSWORD="<prv_pw>" \
+  -e ALLOW_PRODUCTION_RESTORE=YES \
+  -e BACKUP_AGE_IDENTITY="/work/age-key.txt" \
+  node:22-alpine sh -c "apk add --no-cache postgresql16-client age bash && ./scripts/restore-db.sh ./backups/gymniti_*.dump.age smart_gym_manager"
+```
+This guarantees:
+- Actual target DB name matches `DATABASE_URL_ADMIN` **and** `SELECT current_database()`.
+- All 6 roles recreated `NOSUPERUSER NOBYPASSRLS` (`sgm_definer` `NOLOGIN`).
+- Full ownership, column-level `GRANT`s, `REVOKE EXECUTE FROM PUBLIC`, and `FORCE RLS` policies restored intact.
+- `db:finalize` revokes temporary `CREATE` on `public` from `sgm_definer`.
+- `db:verify` verifies every invariant before cutover.
+
+### 11. Compare Restored Ledger Totals & Row Counts
+Confirm `db:verify` prints **`ALL CHECKS PASSED`** and exact `payment_records` sums match Neon identically. Remove temporary `age-key.txt` from the VM immediately after verifying!
 
 ### 12. Build & Launch Web + Worker Containers
 ```bash
 docker compose up -d --build web worker
 ```
-*(Builds natively for Linux ARM64 or AMD64!)*
 
 ### 13. Enable Automatic HTTPS Reverse Proxy (Caddy)
 ```bash
@@ -82,26 +113,25 @@ docker compose --profile proxy up -d caddy
 ```
 
 ### 14. Smoke Test Before DNS Cutover
-- Test with `curl --resolve <domain>:443:<oci-ip> https://<domain>/api/v1/health` → expect HTTP `200`, `database: "ok"`.
-- Verify login, customer account preserved (same email + scrypt password hash!), session cookie (`__Host-sgm_session`), member list, fee balance, and manual WhatsApp link.
+- `curl --resolve <domain>:443:<oci-ip> https://<domain>/api/v1/health` → HTTP `200`, `database: "ok"`.
+- Verify owner login, password reset, member list, fee totals, renewal, manual WhatsApp link, and logout.
 
 ### 15. Switch Production DNS
-- Lower DNS TTL to 60s before cutover.
-- Update `A` record to OCI VM public IP.
-- Keep **Netlify running in read-only standby for 72 hours** (without `DATABASE_URL_WORKER`).
+- Update `A` record (TTL 60s) to OCI VM public IP.
+- Keep **Neon in read-only mode** and Netlify **without `DATABASE_URL_WORKER`** for 72 hours.
 
-### 16. Verify Live Customer Accounts & Worker
-- Check `docker compose logs -f worker` for clean `worker_batch_completed` JSON logs at 08:00 AM IST.
+### 16. Verify Live Accounts & Worker Heartbeat
+- `docker compose ps` shows `postgres`, `web`, `worker`, `caddy` **healthy**.
+- `docker compose logs -f worker` shows clean JSON `worker_batch_completed` logs at 08:00 AM IST.
 
-### 17. Schedule Automated Encrypted Backups on OCI
-- Add daily cron job on host:
-  ```cron
-  30 20 * * * cd /home/ubuntu/gymniti && DATABASE_URL_ADMIN="..." BACKUP_AGE_RECIPIENT="age1..." ./scripts/backup-db.sh /var/backups/gymniti 30 >> /var/log/gymniti-backup.log 2>&1
-  ```
-- Copy encrypted `.dump.age` files off-host (e.g., OCI Object Storage Always Free 10 GB bucket).
+### 17. Schedule Automated Encrypted Off-Host Backups
+```cron
+30 20 * * * cd /home/ubuntu/gymniti && DATABASE_URL_ADMIN="postgresql://postgres:<pw>@postgres:5432/smart_gym_manager" BACKUP_AGE_RECIPIENT="age1..." BACKUP_REQUIRE_ENCRYPTION=true docker run --rm --network gymniti_internal -v /home/ubuntu/gymniti:/work -v /var/backups/gymniti:/backups -w /work postgres:16-alpine sh -c "apk add --no-cache age bash && ./scripts/backup-db.sh /backups 30" >> /var/log/gymniti-backup.log 2>&1
+```
 
 ### 18. Rollback Plan (If Cutover Fails)
-1. Stop OCI `worker` immediately (`docker compose stop worker`).
+1. Stop OCI `worker` and `web` (`docker compose stop worker web`) — **zero split-brain writes!**
 2. Point DNS `A` record back to Netlify.
-3. Re-enable `DATABASE_URL_WORKER` on Netlify.
-4. Keep OCI PostgreSQL intact for root-cause inspection (never overwrite Neon during rollback window!).
+3. Re-enable Neon writes (`ALTER DATABASE neondb SET default_transaction_read_only = off;`).
+4. Re-enable `DATABASE_URL_WORKER` on Netlify.
+5. Keep OCI PostgreSQL intact for root-cause inspection.

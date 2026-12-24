@@ -23,47 +23,102 @@ function getEnvKey(role: DbRoleName): string {
   }
 }
 
+const SSL_QUERY_PARAMS = ['sslmode', 'uselibpqcompat', 'sslcert', 'sslkey', 'sslrootcert'] as const;
+
+function isLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h === '[::1]' ||
+    h === 'postgres' ||
+    h === 'db' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal')
+  );
+}
+
 /**
- * Determines provider-independent TLS configuration for PostgreSQL connections.
+ * Strips SSL-related query parameters from a PostgreSQL connection URL so
+ * `pg-connection-string` cannot silently override our explicit verified `ssl` config
+ * (e.g., `?uselibpqcompat=true&sslmode=require` overriding `rejectUnauthorized: true`).
+ */
+export function stripSslQueryParams(connectionString: string): {
+  sanitizedUrl: string;
+  urlSslMode: string;
+  urlUsesLibpqCompat: boolean;
+  hostname: string;
+} {
+  let urlSslMode = '';
+  let urlUsesLibpqCompat = false;
+  let hostname = '';
+  let sanitizedUrl = connectionString;
+
+  try {
+    const parsed = new URL(connectionString);
+    hostname = parsed.hostname;
+    urlSslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
+    urlUsesLibpqCompat = (parsed.searchParams.get('uselibpqcompat') ?? '').toLowerCase() === 'true';
+    for (const key of SSL_QUERY_PARAMS) {
+      parsed.searchParams.delete(key);
+    }
+    sanitizedUrl = parsed.toString();
+  } catch {
+    // Caller validation surfaces malformed DSNs safely without logging credentials
+  }
+
+  return { sanitizedUrl, urlSslMode, urlUsesLibpqCompat, hostname };
+}
+
+/**
+ * Determines provider-independent, fail-closed TLS configuration for PostgreSQL.
  * Supports Neon, AWS RDS, OCI self-managed PostgreSQL, Docker, and localhost.
+ * Rejects insecure TLS configurations on cloud deployments or remote hosts.
  */
 export function resolveSslConfig(
   connectionString: string,
   env: Record<string, string | undefined> = process.env
 ): PoolConfig['ssl'] {
+  const { urlSslMode, hostname } = stripSslQueryParams(connectionString);
   const explicit = (env.DATABASE_SSL ?? '').trim().toLowerCase();
-  if (explicit === 'false' || explicit === 'disable' || explicit === 'off') {
+  const allowInsecure = (env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase() === 'false';
+  const isCloud = env.NETLIFY === 'true' || env.SERVERLESS === 'true';
+  const isRemoteHost = Boolean(hostname && !isLocalHostname(hostname));
+
+  // Reject explicit insecure TLS disable on cloud/serverless or remote production hosts
+  const disablingTls =
+    explicit === 'false' || explicit === 'disable' || explicit === 'off' || urlSslMode === 'disable';
+
+  if (disablingTls) {
+    if (isCloud || (env.NODE_ENV === 'production' && isRemoteHost)) {
+      throw new Error('Insecure PostgreSQL TLS configuration is forbidden on cloud or remote production hosts.');
+    }
     return false;
   }
 
-  let urlSslMode = '';
-  try {
-    const parsed = new URL(connectionString);
-    urlSslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
-  } catch {
-    // Ignore parse errors; caller validation will surface invalid DSNs safely
-  }
-
   const shouldEnable =
+    isCloud ||
+    isRemoteHost ||
     explicit === 'true' ||
     explicit === 'require' ||
     explicit === 'verify-full' ||
     urlSslMode === 'require' ||
     urlSslMode === 'verify-ca' ||
-    urlSslMode === 'verify-full';
+    urlSslMode === 'verify-full' ||
+    urlSslMode === 'prefer';
 
   if (!shouldEnable) {
     return undefined;
   }
 
-  const ca = env.DATABASE_SSL_CA?.trim();
-  // Fail-closed TLS: always verify server certificates by default (works with Neon, RDS, OCI Let's Encrypt).
-  // Only disable verification if explicitly opted out via DATABASE_SSL_REJECT_UNAUTHORIZED=false.
-  const allowInsecure = (env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase() === 'false';
-  const rejectUnauthorized = !allowInsecure;
+  if (allowInsecure && (isCloud || (env.NODE_ENV === 'production' && isRemoteHost))) {
+    throw new Error('DATABASE_SSL_REJECT_UNAUTHORIZED=false is forbidden on cloud or remote production hosts.');
+  }
 
+  const ca = env.DATABASE_SSL_CA?.trim();
   return {
-    rejectUnauthorized,
+    rejectUnauthorized: !allowInsecure,
     ...(ca ? { ca } : {}),
   };
 }
@@ -98,14 +153,17 @@ export function resolvePoolMax(
 export function buildPoolConfig(
   role: DbRoleName,
   connectionString: string,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  overrides: { connectionTimeoutMillis?: number; statementTimeoutMs?: number } = {}
 ): PoolConfig {
+  const { sanitizedUrl } = stripSslQueryParams(connectionString);
   const ssl = resolveSslConfig(connectionString, env);
   return {
-    connectionString,
+    connectionString: sanitizedUrl,
     max: resolvePoolMax(role, env),
-    idleTimeoutMillis: env.NETLIFY === 'true' ? 10_000 : 30_000,
-    connectionTimeoutMillis: 8_000,
+    idleTimeoutMillis: env.NETLIFY === 'true' || env.SERVERLESS === 'true' ? 10_000 : 30_000,
+    connectionTimeoutMillis: overrides.connectionTimeoutMillis ?? 8_000,
+    ...(overrides.statementTimeoutMs ? { statement_timeout: overrides.statementTimeoutMs } : {}),
     ...(ssl !== undefined ? { ssl } : {}),
   };
 }

@@ -257,8 +257,13 @@ export default function DashboardPage() {
         </Link>
       </div>
 
-      <div className="h2row">
+      <div className="h2row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
         <h2>Today</h2>
+        {data && data.scheduledMembers > 0 && (
+          <Link className="link small" href="/members?f=scheduled">
+            {data.scheduledMembers} scheduled
+          </Link>
+        )}
       </div>
       <div className="list people">
         {todayRows.length === 0 ? (

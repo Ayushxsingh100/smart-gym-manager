@@ -26,7 +26,9 @@ export default async function handler(): Promise<Response> {
       workerId: 'netlify-catchup',
       nowInstant: new Date(),
       maxJobs: 25,
-      timeBudgetMs: 22_000,
+      timeBudgetMs: 25_000,
+      cleanupReserveMs: 4_000,
+      minJobStartBudgetMs: 2_000,
     });
     logEvent('info', 'netlify_catchup_completed', { ...result });
     return new Response(JSON.stringify({ ok: true, ...result }), {

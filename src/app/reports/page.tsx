@@ -47,14 +47,44 @@ interface RenewalRow {
   amount_paid_paise: string;
 }
 
+interface DailySummary {
+  report_date: string;
+  capture_mode: string;
+  total_members: number;
+  active_members: number;
+  scheduled_members: number;
+  expiring_members: number;
+  expired_members: number;
+  prev_day_collections_paise: string;
+  outstanding_fees_paise: string;
+  pending_follow_ups: number;
+}
+
+function humanCaptureMode(mode: string): string {
+  switch (mode) {
+    case 'scheduled_snapshot':
+      return 'Daily snapshot';
+    case 'delayed_catchup':
+      return 'Later same day';
+    default:
+      return 'Rebuilt later';
+  }
+}
+
 export default function ReportsPage() {
   const router = useRouter();
   const currentMonth = getTodayIstIso().slice(0, 7);
   const [month, setMonth] = useState(currentMonth);
   const [monthly, setMonthly] = useState<MonthlyReport | null>(null);
   const [renewals, setRenewals] = useState<RenewalRow[]>([]);
+  const [summaries, setSummaries] = useState<DailySummary[]>([]);
   const [dash, setDash] = useState<DashboardData | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const [mYear, mNum] = month.split('-').map(Number);
+  const lastDay = mYear && mNum ? new Date(Date.UTC(mYear, mNum, 0)).getUTCDate() : 28;
+  const fromDate = `${month}-01`;
+  const toDate = `${month}-${String(lastDay).padStart(2, '0')}`;
 
   function showToast(msg: string) {
     setToast(msg);
@@ -63,25 +93,28 @@ export default function ReportsPage() {
 
   async function loadReports(targetMonth = month) {
     const [y, m] = targetMonth.split('-').map(Number);
-    const lastDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 28;
-    const fromDate = `${targetMonth}-01`;
-    const toDate = `${targetMonth}-${String(lastDay).padStart(2, '0')}`;
+    const lDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 28;
+    const fDate = `${targetMonth}-01`;
+    const tDate = `${targetMonth}-${String(lDay).padStart(2, '0')}`;
     try {
-      const [mRes, rRes, dRes] = await Promise.all([
+      const [mRes, rRes, dRes, sRes] = await Promise.all([
         fetch(`/api/v1/reports/monthly-collections?month=${encodeURIComponent(targetMonth)}`),
-        fetch(`/api/v1/reports/renewals?fromDate=${fromDate}&toDate=${toDate}`),
+        fetch(`/api/v1/reports/renewals?fromDate=${fDate}&toDate=${tDate}`),
         fetch('/api/v1/dashboard'),
+        fetch('/api/v1/reports/daily'),
       ]);
-      if (mRes.status === 401 || rRes.status === 401 || dRes.status === 401) {
+      if (mRes.status === 401 || rRes.status === 401 || dRes.status === 401 || sRes.status === 401) {
         router.push('/login');
         return;
       }
       const mJson = await mRes.json();
       const rJson = await rRes.json();
       const dJson = await dRes.json();
+      const sJson = await sRes.json();
       if (mRes.ok) setMonthly(mJson.report ?? null);
       if (rRes.ok) setRenewals(rJson.report?.renewals ?? []);
       if (dRes.ok) setDash(dJson.dashboard ?? null);
+      if (sRes.ok) setSummaries(sJson.summaries ?? []);
     } catch {
       showToast('Could not load reports');
     }
@@ -193,13 +226,44 @@ export default function ReportsPage() {
             <IcoDownload />
           </span>
         </a>
-        <a className="row" href="/api/v1/reports/export?type=renewals">
+        <a
+          className="row"
+          href={`/api/v1/reports/export?type=renewals&month=${encodeURIComponent(month)}&fromDate=${fromDate}&toDate=${toDate}`}
+        >
           <span className="grow">Renewals</span>
           <span className="link">
             <IcoDownload />
           </span>
         </a>
       </div>
+
+      <details>
+        <summary>
+          Daily summaries
+          <IcoChevRight />
+        </summary>
+        <div className="list">
+          {summaries.length === 0 ? (
+            <p className="empty">No daily summaries saved yet</p>
+          ) : (
+            summaries.slice(0, 30).map((s) => (
+              <div key={s.report_date} className="row">
+                <span className="grow">
+                  <b>{formatShortDate(s.report_date)}</b>
+                  <br />
+                  <span className="small sub">
+                    {humanCaptureMode(s.capture_mode)} · {s.active_members} active · {s.expiring_members} ending · {s.expired_members} ended
+                    {s.scheduled_members > 0 ? ` · ${s.scheduled_members} scheduled` : ''}
+                  </span>
+                </span>
+                <span className="sub small">
+                  {formatInr(s.prev_day_collections_paise)}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </details>
 
       <details>
         <summary>

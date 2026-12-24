@@ -10,6 +10,12 @@ export class LeaseLostError extends Error {
   }
 }
 
+export interface JobExecutionBudget {
+  deadlineEpochMs: number;
+  statementTimeoutMs: number;
+  lockTimeoutMs: number;
+}
+
 export interface ClaimedJob {
   id: string;
   gym_id: string | null;
@@ -162,7 +168,12 @@ export async function claimNextJob(
  * Executes a claimed job with strict lease fencing inside the SAME DB transaction
  * as all domain side effects. If the lease was lost, rolls back everything.
  */
-export async function executeClaimedJob(job: ClaimedJob, workerId: string, nowInstant: Date = new Date()): Promise<void> {
+export async function executeClaimedJob(
+  job: ClaimedJob,
+  workerId: string,
+  nowInstant: Date = new Date(),
+  budget?: JobExecutionBudget
+): Promise<void> {
   const logId = generateUuid();
   const pool = getPool('worker');
   await pool.query(
@@ -174,6 +185,15 @@ export async function executeClaimedJob(job: ClaimedJob, workerId: string, nowIn
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Apply genuine PostgreSQL server-side statement & lock deadlines inside this transaction
+    // so slow or contended operations are cancelled cleanly & rolled back (never orphaned Promise.race).
+    if (budget) {
+      const remMs = Math.max(250, budget.deadlineEpochMs - Date.now());
+      const stmtMs = Math.max(250, Math.min(budget.statementTimeoutMs, remMs));
+      const lockMs = Math.max(250, Math.min(budget.lockTimeoutMs, stmtMs));
+      await client.query(`SELECT set_config('statement_timeout', $1, true)`, [`${stmtMs}ms`]);
+      await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockMs}ms`]);
+    }
     if (job.gym_id) {
       await client.query("SELECT set_config('app.current_gym_id', $1, true)", [job.gym_id]);
     }

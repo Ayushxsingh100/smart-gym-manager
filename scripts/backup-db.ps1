@@ -3,12 +3,8 @@
   Full-fidelity PostgreSQL backup script for GymNiti (Windows PowerShell).
   Preserves schema ownership, sgm_definer function ownership, column-level GRANTs,
   REVOKE EXECUTE FROM PUBLIC, and FORCE ROW LEVEL SECURITY policies.
-  NEVER passes --no-owner or --no-privileges.
-  NEVER logs credentials or database URLs.
-
-.EXAMPLE
-  $env:DATABASE_URL_ADMIN="postgresql://postgres:<pw>@localhost:5432/smart_gym_manager"
-  .\scripts\backup-db.ps1 -OutDir .\backups -RetainDays 30
+  Fails safely if encryption is requested (BACKUP_REQUIRE_ENCRYPTION=true or
+  BACKUP_AGE_RECIPIENT set) and `age` is unavailable.
 #>
 param(
   [string]$OutDir = ".\backups",
@@ -18,7 +14,17 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $env:DATABASE_URL_ADMIN) {
-  throw "DATABASE_URL_ADMIN is required (operator-only privileged connection; use Neon DIRECT URL, never -pooler)."
+  throw "DATABASE_URL_ADMIN is required (operator-only direct URL, never -pooler)."
+}
+
+$requireEnc = ($env:BACKUP_REQUIRE_ENCRYPTION -eq "true") -or [bool]$env:BACKUP_AGE_RECIPIENT
+if ($requireEnc) {
+  if (-not $env:BACKUP_AGE_RECIPIENT) {
+    throw "BACKUP_REQUIRE_ENCRYPTION=true requires BACKUP_AGE_RECIPIENT to be set."
+  }
+  if (-not (Get-Command age -ErrorAction SilentlyContinue)) {
+    throw "Encryption requested (BACKUP_AGE_RECIPIENT/BACKUP_REQUIRE_ENCRYPTION) but 'age' is not installed. Refusing plaintext fallback."
+  }
 }
 
 if (-not (Get-Command pg_dump -ErrorAction SilentlyContinue)) {
@@ -28,30 +34,35 @@ if (-not (Get-Command pg_dump -ErrorAction SilentlyContinue)) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $dumpFile = Join-Path $OutDir "gymniti_$stamp.dump"
-$shaFile = "$dumpFile.sha256"
+$finalFile = $dumpFile
 
-Write-Host "[backup] Creating full-fidelity backup: $dumpFile"
-pg_dump --format=custom --no-tablespaces --file="$dumpFile" "$env:DATABASE_URL_ADMIN"
-if ($LASTEXITCODE -ne 0) { throw "pg_dump failed with exit code $LASTEXITCODE" }
+try {
+  Write-Host "[backup] Creating full-fidelity backup..."
+  pg_dump --format=custom --no-tablespaces --file="$dumpFile" "$env:DATABASE_URL_ADMIN"
+  if ($LASTEXITCODE -ne 0) { throw "pg_dump failed with exit code $LASTEXITCODE" }
 
-$hash = (Get-FileHash -Path $dumpFile -Algorithm SHA256).Hash.ToLower()
-"$hash  $(Split-Path -Leaf $dumpFile)" | Set-Content -Path $shaFile -Encoding ascii
-Write-Host "[backup] SHA-256 recorded: $shaFile"
+  if ($requireEnc) {
+    $encFile = "$dumpFile.age"
+    age -r $env:BACKUP_AGE_RECIPIENT -o $encFile $dumpFile
+    if ($LASTEXITCODE -ne 0) { throw "age encryption failed with exit code $LASTEXITCODE" }
+    Remove-Item -Path $dumpFile -Force
+    $finalFile = $encFile
+    Write-Host "[backup] Encrypted backup created: $encFile (plaintext dump removed)"
+  }
 
-# Optional encryption if `age` is available and BACKUP_AGE_RECIPIENT is set
-if ($env:BACKUP_AGE_RECIPIENT -and (Get-Command age -ErrorAction SilentlyContinue)) {
-  $encFile = "$dumpFile.age"
-  age -r $env:BACKUP_AGE_RECIPIENT -o $encFile $dumpFile
-  if ($LASTEXITCODE -ne 0) { throw "age encryption failed" }
-  Remove-Item -Path $dumpFile -Force
-  Write-Host "[backup] Encrypted backup created: $encFile (plaintext dump removed)"
+  $shaFile = "$finalFile.sha256"
+  $hash = (Get-FileHash -Path $finalFile -Algorithm SHA256).Hash.ToLower()
+  "$hash  $(Split-Path -Leaf $finalFile)" | Set-Content -Path $shaFile -Encoding ascii
+  Write-Host "[backup] SHA-256 recorded: $shaFile"
+} catch {
+  if (Test-Path $dumpFile) { Remove-Item -Path $dumpFile -Force -ErrorAction SilentlyContinue }
+  throw
 }
 
-# Retention pruning (only removes old gymniti_*.dump/.sha256/.age files)
 if ($RetainDays -gt 0) {
   $cutoff = (Get-Date).AddDays(-$RetainDays)
   Get-ChildItem -Path $OutDir -File | Where-Object {
-    $_.Name -match '^gymniti_\d{8}-\d{6}\.(dump|dump\.sha256|dump\.age)$' -and $_.LastWriteTime -lt $cutoff
+    $_.Name -match '^gymniti_\d{8}-\d{6}\.(dump|dump\.sha256|dump\.age|dump\.age\.sha256)$' -and $_.LastWriteTime -lt $cutoff
   } | Remove-Item -Force
 }
 

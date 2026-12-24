@@ -30,10 +30,41 @@ interface FeeRow {
   status: string;
 }
 
+interface FeeSummary {
+  totalCount: number;
+  totalDuePaise: string;
+  totalPaidPaise: string;
+  totalOutstandingPaise: string;
+  netCollectionsPaise: string;
+  openingBalancesPaise: string;
+}
+
+interface Pagination {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+}
+
 export default function FeesPage() {
   const router = useRouter();
   const [fees, setFees] = useState<FeeRow[]>([]);
-  const [filter, setFilter] = useState<'all' | 'unpaid' | 'paid'>('all');
+  const [summary, setSummary] = useState<FeeSummary>({
+    totalCount: 0,
+    totalDuePaise: '0',
+    totalPaidPaise: '0',
+    totalOutstandingPaise: '0',
+    netCollectionsPaise: '0',
+    openingBalancesPaise: '0',
+  });
+  const [pagination, setPagination] = useState<Pagination>({
+    page: 1,
+    pageSize: 50,
+    totalCount: 0,
+    totalPages: 1,
+  });
+  const [filter, setFilter] = useState<'all' | 'pending' | 'paid'>('all');
+  const [page, setPage] = useState(1);
   const [collectTarget, setCollectTarget] = useState<CollectTarget | null>(null);
   const [okState, setOkState] = useState<{ big: string; small?: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -43,31 +74,43 @@ export default function FeesPage() {
     window.setTimeout(() => setToast(null), 2600);
   }
 
-  async function load() {
+  async function load(st = filter, p = page) {
+    const qs = new URLSearchParams();
+    if (st !== 'all') qs.set('status', st);
+    qs.set('page', String(p));
+    qs.set('pageSize', '50');
     try {
-      const res = await fetch('/api/v1/fees');
+      const res = await fetch(`/api/v1/fees?${qs.toString()}`);
       if (res.status === 401) {
         router.push('/login');
         return;
       }
       const data = await res.json();
-      if (res.ok) setFees(data.fees ?? []);
-      else showToast(data.error ?? 'Could not load fees');
+      if (res.ok) {
+        setFees(data.fees ?? []);
+        if (data.summary) setSummary(data.summary);
+        if (data.pagination) setPagination(data.pagination);
+      } else {
+        showToast(data.error ?? 'Could not load fees');
+      }
     } catch {
       showToast('Network error');
     }
   }
 
   useEffect(() => {
-    load();
+    load(filter, page);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [filter, page]);
 
-  const totalPaidPaise = fees.reduce((acc, f) => acc + BigInt(f.amount_paid_paise), 0n);
-  const totalPendingPaise = fees.reduce((acc, f) => acc + BigInt(f.outstanding_paise), 0n);
+  // Authoritative server-side totals across ALL records (never just the visible page!)
+  const netReceivedPaise = BigInt(summary.netCollectionsPaise);
+  const totalPendingPaise = BigInt(summary.totalOutstandingPaise);
+  const openingBalancesPaise = BigInt(summary.openingBalancesPaise);
 
   const openFees = fees.filter((f) => BigInt(f.outstanding_paise) > 0n);
   const paidFees = fees.filter((f) => BigInt(f.outstanding_paise) === 0n);
+  const todayIst = getTodayIstIso();
 
   return (
     <AppShell pageId="p-fees">
@@ -80,7 +123,10 @@ export default function FeesPage() {
               name="fstate"
               value="all"
               checked={filter === 'all'}
-              onChange={() => setFilter('all')}
+              onChange={() => {
+                setFilter('all');
+                setPage(1);
+              }}
             />
             <span>All</span>
           </label>
@@ -89,8 +135,11 @@ export default function FeesPage() {
               type="radio"
               name="fstate"
               value="unpaid"
-              checked={filter === 'unpaid'}
-              onChange={() => setFilter('unpaid')}
+              checked={filter === 'pending'}
+              onChange={() => {
+                setFilter('pending');
+                setPage(1);
+              }}
             />
             <span>Pending</span>
           </label>
@@ -100,7 +149,10 @@ export default function FeesPage() {
               name="fstate"
               value="paid"
               checked={filter === 'paid'}
-              onChange={() => setFilter('paid')}
+              onChange={() => {
+                setFilter('paid');
+                setPage(1);
+              }}
             />
             <span>Paid</span>
           </label>
@@ -109,13 +161,18 @@ export default function FeesPage() {
 
       <section className="card money">
         <MoneyWheel
-          receivedPaise={totalPaidPaise}
+          receivedPaise={netReceivedPaise}
           pendingPaise={totalPendingPaise}
-          label={`${formatInr(totalPaidPaise)} received, ${formatInr(totalPendingPaise)} pending`}
+          label={`${formatInr(netReceivedPaise)} received, ${formatInr(totalPendingPaise)} pending`}
         />
         <div>
           <span className="sub">Received</span>
-          <strong data-v="collected">{formatInr(totalPaidPaise)}</strong>
+          <strong data-v="collected">{formatInr(netReceivedPaise)}</strong>
+          {openingBalancesPaise > 0n && (
+            <span className="sub small" style={{ display: 'block', marginTop: 4 }}>
+              Old balance {formatInr(openingBalancesPaise)}
+            </span>
+          )}
         </div>
         <div className="due">
           <span className="sub">Pending</span>
@@ -137,9 +194,9 @@ export default function FeesPage() {
               openFees.map((f) => {
                 const paid = BigInt(f.amount_paid_paise);
                 const owed = BigInt(f.outstanding_paise);
-                const todayIst = getTodayIstIso();
                 const remaining = daysDiffIso(todayIst, f.end_date) + 1;
-                const derivedStatus = remaining <= 0 ? 'expired' : remaining <= 7 ? 'expiring' : 'active';
+                const derivedStatus =
+                  remaining <= 0 ? 'expired' : remaining <= 7 ? 'expiring' : 'active';
                 const vis = getMemberPlateVisual({
                   effectiveStatus: derivedStatus,
                   startDate: f.start_date,
@@ -186,7 +243,7 @@ export default function FeesPage() {
         </section>
       )}
 
-      {filter !== 'unpaid' && (
+      {filter !== 'pending' && (
         <section id="sec-paid">
           <div className="h2row">
             <h2>Paid</h2>
@@ -200,6 +257,7 @@ export default function FeesPage() {
                   effectiveStatus: 'active',
                   startDate: f.start_date,
                   endDate: f.end_date,
+                  businessDate: todayIst,
                 });
                 return (
                   <div key={f.id} className="row face has" data-state="paid">
@@ -221,6 +279,30 @@ export default function FeesPage() {
             )}
           </div>
         </section>
+      )}
+
+      {pagination.totalPages > 1 && (
+        <div className="pager">
+          <button
+            type="button"
+            className="btn pill"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            Previous
+          </button>
+          <span className="sub">
+            Page {pagination.page} of {pagination.totalPages} ({pagination.totalCount})
+          </span>
+          <button
+            type="button"
+            className="btn pill"
+            disabled={page >= pagination.totalPages}
+            onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+          >
+            Next
+          </button>
+        </div>
       )}
 
       <CollectSheet

@@ -12,8 +12,8 @@ import {
   recordFailedLoginAttempt,
 } from '@/modules/auth/rate-limit';
 import { createPlan } from '@/modules/plans/service';
-import { commitMemberCsvImport, listMembers, registerMemberWithPlan } from '@/modules/members/service';
-import { ConflictError, recordManualPayment, renewMembership, reversePayment } from '@/modules/fees/service';
+import { commitMemberCsvImport, listMembers, listMembersWithMeta, registerMemberWithPlan } from '@/modules/members/service';
+import { ConflictError, listFeesWithMeta, recordManualPayment, renewMembership, reversePayment } from '@/modules/fees/service';
 import { claimNextJob, enqueueMissingDailyJobs, executeClaimedJob } from '@/automation/worker';
 import { getLiveDashboard, getMonthlyCollectionReport } from '@/modules/reports/service';
 
@@ -730,4 +730,72 @@ describe.skipIf(!hasDb)('PostgreSQL integration suite (RLS, definer role, queue,
     expect(await verifyPassword(oldPassword, updatedHash)).toBe(false);
     expect(await verifyPassword(newPassword, updatedHash)).toBe(true);
   }, 20_000);
+
+  // Final Independent Audit Remediation #6: >500 records authoritative aggregates, pagination & search
+  it('computes exact server-side fee aggregates, opening-balance separation, pagination, and search past 500 records', async () => {
+    const gymBig = generateUuid();
+    const userBig = generateUuid();
+    const prov = await getPool('provision').connect();
+    try {
+      await prov.query('BEGIN');
+      await prov.query("SELECT set_config('app.current_gym_id', $1, true)", [gymBig]);
+      await prov.query('INSERT INTO gyms (id, name) VALUES ($1, $2)', [gymBig, 'Scale 520 Gym']);
+      await prov.query(
+        "INSERT INTO users (id, gym_id, email, full_name, role) VALUES ($1, $2, $3, 'Scale Owner', 'owner')",
+        [userBig, gymBig, `scale-${gymBig}@test.local`]
+      );
+      await prov.query('COMMIT');
+    } finally {
+      prov.release();
+    }
+
+    const plan = await createPlan(gymBig, userBig, { name: 'Scale Monthly', durationDays: 30, priceRupees: '100' });
+    // Insert 520 synthetic members + fees + 100 opening balances + 420 manual payments cleanly
+    await withTenantTx('app', gymBig, async (c) => {
+      for (let i = 1; i <= 520; i += 1) {
+        const mid = generateUuid();
+        const msid = generateUuid();
+        const fid = generateUuid();
+        const phone = `+9195${String(i).padStart(8, '0')}`;
+        const name = i === 515 ? 'Zebra Needle Member 515' : `Member ${String(i).padStart(3, '0')}`;
+        const isOpening = i <= 100;
+        const paidPaise = isOpening ? '5000' : '10000';
+        const feeStatus = isOpening ? 'partially_paid' : 'paid';
+        await c.query(
+          'INSERT INTO members (id, gym_id, full_name, phone_e164, phone_display) VALUES ($1, $2, $3, $4, $4)',
+          [mid, gymBig, name, phone]
+        );
+        await c.query(
+          `INSERT INTO memberships (id, gym_id, member_id, plan_id, plan_name_snapshot, duration_days_snapshot, start_date, end_date, status, renewal_type, renewal_idempotency_key, renewed_by_user_id)
+           VALUES ($1, $2, $3, $4, 'Scale Monthly', 30, '2026-12-01', '2026-12-30', 'active', 'initial', $5, $6)`,
+          [msid, gymBig, mid, plan.id, `scale-init-${i}`, userBig]
+        );
+        await c.query(
+          `INSERT INTO fee_obligations (id, gym_id, membership_id, member_id, amount_due_paise, amount_paid_paise, status, due_date, authority_source)
+           VALUES ($1, $2, $3, $4, 10000, $5, $6, '2026-12-01', 'gym_manager')`,
+          [fid, gymBig, msid, mid, paidPaise, feeStatus]
+        );
+        await c.query(
+          `INSERT INTO payment_records (id, gym_id, fee_obligation_id, membership_id, member_id, entry_type, amount_paise, payment_date, idempotency_key, recorded_by_user_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, '2026-12-01', $8, $9)`,
+          [generateUuid(), gymBig, fid, msid, mid, isOpening ? 'opening_balance' : 'manual_payment', paidPaise, `scale-pay-${i}`, userBig]
+        );
+      }
+    });
+
+    const page1 = await listFeesWithMeta(gymBig, { page: 1, pageSize: 50 });
+    expect(page1.rows.length).toBe(50);
+    expect(page1.pagination.totalCount).toBe(520);
+    expect(page1.pagination.totalPages).toBe(11);
+    expect(page1.summary.totalDuePaise).toBe('5200000'); // 520 * 10000
+    expect(page1.summary.totalPaidPaise).toBe('4700000'); // 100*5000 + 420*10000
+    expect(page1.summary.totalOutstandingPaise).toBe('500000'); // 100 * 5000
+    expect(page1.summary.netCollectionsPaise).toBe('4200000'); // ONLY manual_payment
+    expect(page1.summary.openingBalancesPaise).toBe('500000'); // strictly separated!
+
+    // Server-side search MUST find member #515 beyond the old 500 cap
+    const searchRes = await listMembersWithMeta(gymBig, { search: 'Zebra Needle Member 515', page: 1, pageSize: 20 });
+    expect(searchRes.counts.all).toBe(1);
+    expect(searchRes.rows.map((r) => r.full_name)).toEqual(['Zebra Needle Member 515']);
+  }, 30_000);
 });

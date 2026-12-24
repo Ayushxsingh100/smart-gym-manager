@@ -151,21 +151,115 @@ export function buildCsvPreviewFromRows(params: {
   };
 }
 
+export interface MemberStatusCounts {
+  all: number;
+  active: number;
+  expiring: number;
+  expired: number;
+  scheduled: number;
+}
+
 export async function listMembers(
   gymId: string,
   opts: { search?: string; status?: string; includeArchived?: boolean; limit?: number } = {}
 ) {
+  const { rows } = await listMembersWithMeta(gymId, {
+    search: opts.search,
+    status: opts.status,
+    includeArchived: opts.includeArchived,
+    page: 1,
+    pageSize: opts.limit ?? 500,
+  });
+  return rows;
+}
+
+export async function listMembersWithMeta(
+  gymId: string,
+  opts: { search?: string; status?: string; includeArchived?: boolean; page?: number; pageSize?: number } = {}
+) {
   return withTenantTx('app', gymId, async (client) => {
     const search = opts.search?.trim().toLowerCase() ?? '';
-    const safeLimit = Math.min(Math.max(opts.limit ?? 500, 1), 5000);
-    const params: unknown[] = [gymId];
-    let searchClause = '';
-    if (search) {
-      params.push(`%${search}%`);
-      searchClause = `AND (lower(m.full_name) LIKE $2 OR m.phone_e164 LIKE $2 OR lower(COALESCE(m.member_code, '')) LIKE $2)`;
+    const pageSize = Math.min(Math.max(opts.pageSize ?? 60, 1), 5000);
+    const page = Math.max(opts.page ?? 1, 1);
+    const offset = (page - 1) * pageSize;
+
+    const normalizedStatus = opts.status === 'ending' ? 'expiring' : opts.status;
+    const baseWhere: string[] = ['m.gym_id = $1'];
+    const baseParams: unknown[] = [gymId];
+    if (!opts.includeArchived) {
+      baseWhere.push('m.is_archived = FALSE');
     }
-    params.push(safeLimit);
-    const limitParam = `$${params.length}`;
+    if (search) {
+      baseParams.push(`%${search}%`);
+      baseWhere.push(
+        `(lower(m.full_name) LIKE $${baseParams.length} OR m.phone_e164 LIKE $${baseParams.length} OR lower(COALESCE(m.member_code, '')) LIKE $${baseParams.length})`
+      );
+    }
+
+    const lateralJoin = `
+       LEFT JOIN LATERAL (
+         SELECT id, plan_name_snapshot, duration_days_snapshot, start_date, end_date, effective_status, has_successor
+         FROM v_memberships_effective v
+         WHERE v.gym_id = m.gym_id AND v.member_id = m.id
+         ORDER BY
+           CASE v.effective_status
+             WHEN 'active' THEN 1
+             WHEN 'expiring' THEN 2
+             WHEN 'scheduled' THEN 3
+             WHEN 'expired' THEN 4
+             ELSE 5
+           END,
+           v.end_date DESC
+         LIMIT 1
+       ) cur ON TRUE`;
+
+    // Authoritative server-side status counts across ALL matching members (never truncated by pageSize!)
+    const countsRes = await client.query(
+      `SELECT
+         COUNT(*)::int AS all_count,
+         COUNT(*) FILTER (WHERE cur.effective_status = 'active')::int AS active_count,
+         COUNT(*) FILTER (WHERE cur.effective_status = 'expiring')::int AS expiring_count,
+         COUNT(*) FILTER (WHERE cur.effective_status = 'expired')::int AS expired_count,
+         COUNT(*) FILTER (WHERE cur.effective_status = 'scheduled')::int AS scheduled_count
+       FROM members m
+       ${lateralJoin}
+       WHERE ${baseWhere.join(' AND ')}`,
+      baseParams
+    );
+
+    const counts: MemberStatusCounts = {
+      all: Number(countsRes.rows[0]!.all_count),
+      active: Number(countsRes.rows[0]!.active_count),
+      expiring: Number(countsRes.rows[0]!.expiring_count),
+      expired: Number(countsRes.rows[0]!.expired_count),
+      scheduled: Number(countsRes.rows[0]!.scheduled_count),
+    };
+
+    const pageWhere = [...baseWhere];
+    const pageParams = [...baseParams];
+    if (
+      normalizedStatus &&
+      ['active', 'expiring', 'expired', 'scheduled'].includes(normalizedStatus)
+    ) {
+      pageParams.push(normalizedStatus);
+      pageWhere.push(`cur.effective_status = $${pageParams.length}`);
+    }
+
+    const filteredTotal =
+      normalizedStatus === 'active'
+        ? counts.active
+        : normalizedStatus === 'expiring'
+          ? counts.expiring
+          : normalizedStatus === 'expired'
+            ? counts.expired
+            : normalizedStatus === 'scheduled'
+              ? counts.scheduled
+              : counts.all;
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / pageSize));
+
+    pageParams.push(pageSize, offset);
+    const limitIdx = pageParams.length - 1;
+    const offsetIdx = pageParams.length;
 
     const res = await client.query(
       `SELECT
@@ -182,29 +276,22 @@ export async function listMembers(
          fo.amount_paid_paise,
          fo.status AS fee_status
        FROM members m
-       LEFT JOIN LATERAL (
-         SELECT id, plan_name_snapshot, duration_days_snapshot, start_date, end_date, effective_status, has_successor
-         FROM v_memberships_effective v
-         WHERE v.gym_id = m.gym_id AND v.member_id = m.id
-         ORDER BY
-           CASE v.effective_status
-             WHEN 'active' THEN 1
-             WHEN 'expiring' THEN 2
-             WHEN 'scheduled' THEN 3
-             WHEN 'expired' THEN 4
-             ELSE 5
-           END,
-           v.end_date DESC
-         LIMIT 1
-       ) cur ON TRUE
+       ${lateralJoin}
        LEFT JOIN fee_obligations fo
          ON fo.gym_id = m.gym_id AND fo.membership_id = cur.id
-       WHERE m.gym_id = $1
-         ${opts.includeArchived ? '' : 'AND m.is_archived = FALSE'}
-         ${searchClause}
-       ORDER BY lower(m.full_name) ASC
-       LIMIT ${limitParam}`,
-      params
+       WHERE ${pageWhere.join(' AND ')}
+       ORDER BY
+         CASE cur.effective_status
+           WHEN 'expired' THEN 0
+           WHEN 'expiring' THEN 1
+           WHEN 'active' THEN 2
+           WHEN 'scheduled' THEN 3
+           ELSE 4
+         END ASC,
+         cur.end_date ASC NULLS LAST,
+         lower(m.full_name) ASC
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+      pageParams
     );
 
     const rows = res.rows.map((r) => ({
@@ -228,10 +315,16 @@ export async function listMembers(
       fee_status: r.fee_status ? String(r.fee_status) : null,
     }));
 
-    if (opts.status && opts.status !== 'all') {
-      return rows.filter((r) => r.effective_status === opts.status);
-    }
-    return rows;
+    return {
+      rows,
+      counts,
+      pagination: {
+        page: Math.min(page, totalPages),
+        pageSize,
+        totalCount: filteredTotal,
+        totalPages,
+      },
+    };
   });
 }
 

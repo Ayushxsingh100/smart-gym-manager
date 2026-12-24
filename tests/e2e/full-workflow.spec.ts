@@ -203,7 +203,7 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
   await expect(page.getByText('Saved')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'setup');
 
-  // D. Plan creation and editing via GymNiti rack & sheet
+  // D. Plan creation and editing via GymNiti rack & sheet (scoped selector avoids strict-mode collisions)
   await goNav('Plans');
   await expect(page).toHaveURL(/\/plans/);
   await page.getByRole('button', { name: 'New plan' }).click();
@@ -211,9 +211,13 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
   await page.fill('#p2', '30');
   await page.fill('#p3', '1500');
   await page.locator('#plan').getByRole('button', { name: 'Save' }).click();
-  await expect(page.getByText('Monthly')).toBeVisible();
+  await expect(page.locator('#plan')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
+  await expect(page.locator('.peg').getByRole('heading', { name: 'Monthly' })).toBeVisible();
   await page.getByRole('button', { name: 'Edit' }).first().click();
   await page.locator('#plan').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#plan')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
   await assertNoHorizontalOverflow(page, 'plans');
 
   // E. Member registration, CSV preview/commit, search & filter
@@ -226,6 +230,8 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
   await page.fill('#a2', memberPhone);
   await page.fill('#a5', '500');
   await page.locator('#add').getByRole('button', { name: 'Add member' }).click();
+  await expect(page.locator('#add')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
   await expect(page.getByRole('link', { name: 'Rahul E2E' })).toBeVisible();
 
   // CSV Import via ... popover -> Add from list
@@ -239,11 +245,15 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
   await page.getByRole('button', { name: 'Check' }).click();
   await expect(page.locator('#import').getByText('CSV Archive Target')).toBeVisible();
   await page.locator('#import').getByRole('button', { name: 'Add 1' }).click();
+  await expect(page.locator('#import')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
   await expect(page.getByRole('link', { name: 'CSV Archive Target' })).toBeVisible();
+  await assertNoHorizontalOverflow(page, 'members-after-import');
 
-  // Search filter isolates Rahul E2E
+  // Search filter isolates Rahul E2E (waits for server-side debounced response)
   await page.fill('#msearch', 'Rahul E2E');
   await expect(page.getByRole('link', { name: 'Rahul E2E' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'CSV Archive Target' })).toBeHidden();
   await assertNoHorizontalOverflow(page, 'members');
 
   // F–J. Member detail: collect remaining ₹1,000 -> undo payment -> early deferred renewal
@@ -253,19 +263,28 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
 
   await page.getByRole('button', { name: /Collect/i }).click();
   await page.locator('#pay').getByRole('button', { name: /Received/i }).click();
+  await expect(page.locator('#pay')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
   await expect(page.getByText('Paid').first()).toBeVisible();
 
   // Audited payment undo via UI sheet
   await page.getByRole('button', { name: 'Undo' }).first().click();
   await page.fill('#rev-r', 'E2E reversal check');
   await page.locator('#reverse').getByRole('button', { name: 'Undo' }).click();
+  await expect(page.locator('#reverse')).toBeHidden();
   await expect(page.getByText(/undone/i).first()).toBeVisible();
 
-  // Early renewal with "later" deferred-fee switch + audit note
-  await page.fill('#rr', '500');
+  // Early renewal with realistic keyboard input on #rr + assertion + "later" switch + audit note
+  const rr = page.locator('#rr');
+  await rr.click();
+  await rr.press('Control+a');
+  await rr.press('Backspace');
+  await rr.pressSequentially('500');
+  await expect(rr).toHaveValue('500');
   await page.locator('#rl').check();
   await page.fill('#rn', 'Approved balance next week');
   await page.getByRole('button', { name: 'Renew' }).click();
+  await expect(page.locator('#ok')).toBeHidden();
   await expect(page.getByText('Next plan')).toBeVisible();
   await assertNoHorizontalOverflow(page, 'member-detail');
 

@@ -158,16 +158,21 @@ a.row:hover,button.row:hover{background:#FAFAFC}
 .term .row+.row::before{background:#3A3A3D}.term .red{color:#FF6961}.term .btn{background:#3A3A3D;color:#fff}
 
 /* Member cards */
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
-.mcard{background:#fff;border-radius:22px;padding:24px 18px 18px;display:grid;justify-items:center;text-align:center;position:relative;transition:transform .15s}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.grid>*,.two>*,.cards>*,.rack>*{min-width:0}
+.mcard{background:#fff;border-radius:22px;padding:24px 18px 18px;display:grid;justify-items:center;text-align:center;position:relative;transition:transform .15s;min-width:0;overflow-wrap:anywhere}
 .mcard:hover{transform:translateY(-2px)}
-.mcard .name{font-size:19px;font-weight:600;letter-spacing:-.022em;margin-top:14px}
+.mcard .name{font-size:19px;font-weight:600;letter-spacing:-.022em;margin-top:14px;max-width:100%;overflow-wrap:anywhere}
 .mcard .name::after{content:"";position:absolute;inset:0;border-radius:22px}
+.mcard .plan,.mcard .days{max-width:100%;overflow-wrap:anywhere}
 .mcard .days{width:auto;margin-top:8px}.mcard .days b{font-size:32px}.mcard .days b.word{font-size:26px;line-height:43px;font-weight:700}
 .mcard .foot{width:100%;display:flex;align-items:center;justify-content:center;gap:14px;min-height:48px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
-.mcard .btn{position:relative;z-index:1}
+.mcard .btn{position:relative;z-index:1;max-width:100%}
+.seg{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .seg .n{opacity:.55;margin-left:5px}
 .seg .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--c);margin-right:7px}
+.pager{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:18px}
+.pager .sub{font-size:15px}
 
 /* The button already says how much is pending, so the red text is not repeated next to it */
 .mcard .fee:has(.red),.has .fee:has(.red),.has .owe:has(.red){display:none}
@@ -291,43 +296,54 @@ dialog .btn.big{margin-top:18px}
 /* Phone */
 @media (max-width:820px){
   .side{display:none}
-  main{margin:0;padding:16px 16px 112px}
+  main{margin:0;padding:16px 16px 124px}
   .tabs{position:fixed;inset:auto 0 0;display:grid;grid-template-columns:repeat(5,1fr);background:rgba(249,249,251,.88);backdrop-filter:blur(22px) saturate(1.8);-webkit-backdrop-filter:blur(22px) saturate(1.8);border-top:.5px solid #D1D1D6;padding:7px 4px max(12px,env(safe-area-inset-bottom));z-index:9}
   .tabs a,.tabs button{display:grid;justify-items:center;gap:2px;font-size:11px;font-weight:500;letter-spacing:0;color:#7C7C81;min-height:46px;position:relative}
   .tabs .ico{width:27px;height:27px}
   .tabs [aria-current]{color:var(--blue)}
   .tabs em{position:absolute;top:-3px;left:calc(50% + 6px);min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#E3182A;color:#fff;font-style:normal;font-size:12px;line-height:18px;text-align:center}
-  .head{margin-bottom:18px}.head h1{font-size:32px}
+  .head{margin-bottom:18px;flex-wrap:wrap}.head h1{font-size:32px;min-width:0;overflow-wrap:anywhere}
   .add{width:38px;padding:0}.add .t{display:none}.add .ico{margin:0;width:22px;height:22px}
   .h2row{margin-top:30px}
-  .hero{padding:18px}.hero strong{font-size:40px}
-  .money{grid-template-columns:auto 1fr;gap:8px 20px;padding:18px}.money .wheel{grid-row:1/3;width:120px;height:120px;padding:9px}.wheel .disc{--d:102px}.money strong{font-size:32px;margin:0}.money .due{border:0;padding:0}
-  .tiles{grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.tile strong{font-size:34px}
-  .row{padding-inline:16px}
-  .people .row{display:grid;grid-template-columns:54px 1fr auto;gap:0 14px}.people .days b{font-size:20px}.people .days b.word{font-size:16px}
-  .grid{grid-template-columns:1fr 1fr;gap:12px}.mcard{padding:18px 12px 12px;border-radius:20px}.mcard .av.xl{width:88px;height:88px;font-size:25px}.mcard .name{font-size:17px;margin-top:11px}.mcard .days{margin-top:4px;font-size:16px}.mcard .days b{font-size:27px}.mcard .days b.word{font-size:22px;line-height:36px}
-  .mcard .foot{flex-direction:column;justify-content:center;gap:9px;margin-top:10px;padding-top:11px;font-size:15px}.mcard .btn{width:100%}
+  .hero{padding:18px}.hero strong{font-size:36px;overflow-wrap:anywhere}
+  .money{grid-template-columns:auto minmax(0,1fr);gap:8px 18px;padding:18px}.money .wheel{grid-row:1/3;width:110px;height:110px;padding:8px}.wheel .disc{--d:94px}.money strong{font-size:28px;margin:0;overflow-wrap:anywhere}.money .due{border:0;padding:0}
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}.tile strong{font-size:32px}
+  .row{padding-inline:16px;min-width:0}.row .name,.row .grow{overflow-wrap:anywhere}
+  .people .row{display:grid;grid-template-columns:54px minmax(0,1fr) auto;gap:0 12px}.people .days b{font-size:20px}.people .days b.word{font-size:16px}
+  .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .mcard{padding:18px 12px 12px;border-radius:20px}.mcard .av.xl{width:84px;height:84px;font-size:24px}.mcard .name{font-size:17px;margin-top:11px}.mcard .days{margin-top:4px;font-size:15px}.mcard .days b{font-size:26px}.mcard .days b.word{font-size:20px;line-height:32px}
+  .mcard .foot{flex-direction:column;justify-content:center;gap:9px;margin-top:10px;padding-top:11px;font-size:15px}.mcard .btn{width:100%;padding:0 10px;font-size:14px;white-space:normal;height:auto;min-height:44px;line-height:1.15}
   .seg .n{display:none}
   .people .av{grid-row:1/3}.people .grow{grid-column:2;grid-row:1}.people .col{width:auto;font-size:15px}
   .people .days{grid-column:2;grid-row:2}.people .fee{grid-column:3;grid-row:1/3}
   .people .plan,.people .chev{display:none}
-  .people .next{grid-column:3;grid-row:1/3;min-width:0;width:auto!important}.people .btn.pay{padding:0 14px;font-size:15px}
+  .people .next{grid-column:3;grid-row:1/3;min-width:0;width:auto!important}.people .btn.pay{padding:0 12px;font-size:14px}
   .people .has .fee,.people .owe{grid-column:2;grid-row:3}
-  .owed .open .days{grid-row:2}.people .got{grid-column:3;grid-row:1/3;font-size:17px}.people .has:not(.open) .next:not(:has(.btn:not([hidden]))){display:none}
-  .tools{flex-direction:column;align-items:stretch;gap:12px}.search{flex:none;height:40px}.seg span{padding:0 10px}
-  .id{gap:16px;flex-wrap:wrap;margin-bottom:22px}.id h1{font-size:28px}
+  .owed .open .days{grid-row:2}.people .got{grid-column:3;grid-row:1/3;font-size:16px}.people .has:not(.open) .next:not(:has(.btn:not([hidden]))){display:none}
+  .tools{flex-direction:column;align-items:stretch;gap:12px}.search{flex:none;height:40px}.seg span{padding:0 10px;font-size:14px}
+  .id{gap:16px;flex-wrap:wrap;margin-bottom:22px}.id h1{font-size:28px;overflow-wrap:anywhere}
   .id .actions{width:100%;margin:0}.id .actions .btn:not(.round){flex:1}
-  .seg .dot{margin-right:5px;width:8px;height:8px}.seg span{letter-spacing:-.03em}
-  .two,.cards{grid-template-columns:1fr;gap:14px}
-  .rack{grid-template-columns:1fr 1fr;gap:28px 10px}.rack::before{top:80px;height:9px}.peg .hang{height:160px}.peg .disc{--d:calc(var(--m)*.72)!important}
-  .floor .bell{--k:.95;margin:0 -78px}.two .renew{margin-top:16px}
-  .by{gap:20px;justify-content:space-between}.by>div{gap:10px}
-  .month b{min-width:122px;font-size:16px}
-  .field{grid-template-columns:108px 1fr}.stack .field{grid-template-columns:1fr}
-  .toast{bottom:96px}
+  .seg .dot{margin-right:5px;width:8px;height:8px}.seg span{letter-spacing:-.02em}
+  .two,.cards{grid-template-columns:minmax(0,1fr);gap:14px}
+  .rack{grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 10px}.rack::before{top:80px;height:9px}.peg .hang{height:152px}.peg .disc{--d:min(calc(var(--m)*.68),38vw)!important}
+  .floor .bell{--k:.9;margin:0 -78px}.two .renew{margin-top:16px}
+  .by{gap:18px;justify-content:space-between}.by>div{gap:10px}
+  .month b{min-width:112px;font-size:16px}
+  .field{grid-template-columns:104px minmax(0,1fr)}.stack .field{grid-template-columns:minmax(0,1fr)}
+  .toast{bottom:104px;max-width:calc(100vw - 32px);text-align:center}
   dialog:not(#ok){width:100%;max-width:none;margin:auto 0 0;border-radius:20px 20px 0 0;padding-bottom:env(safe-area-inset-bottom)}
   dialog:not(#ok)[open]{animation:up .3s cubic-bezier(.2,.8,.3,1)}
   @keyframes up{from{transform:translateY(100%)}}
+}
+@media (max-width:420px){
+  .grid{grid-template-columns:minmax(0,1fr);gap:12px}
+  .mcard{padding:18px 16px 14px}
+  .people .row{grid-template-columns:46px minmax(0,1fr);gap:4px 12px}
+  .people .av{width:46px;height:46px;font-size:14px}
+  .people .next{grid-column:2;grid-row:3;justify-content:flex-start;margin-top:6px}
+  .people .got{grid-column:2;grid-row:3;margin-top:2px}
+  .money{grid-template-columns:minmax(0,1fr);justify-items:center;text-align:center}
+  .money .wheel{grid-row:auto}
 }
 main[hidden]{display:none}
 @media (prefers-reduced-motion:reduce){*,::before,::after{animation:none!important;transition:none!important}}

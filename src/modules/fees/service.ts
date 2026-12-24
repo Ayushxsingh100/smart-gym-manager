@@ -29,14 +29,107 @@ export class NotFoundError extends Error {
   }
 }
 
-export async function listFees(gymId: string, opts: { status?: string } = {}) {
+export interface FeeSummary {
+  totalCount: number;
+  totalDuePaise: string;
+  totalPaidPaise: string;
+  totalOutstandingPaise: string;
+  netCollectionsPaise: string;
+  openingBalancesPaise: string;
+}
+
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+}
+
+export async function listFees(
+  gymId: string,
+  opts: { status?: string; search?: string; page?: number; pageSize?: number; limit?: number } = {}
+) {
+  const { rows } = await listFeesWithMeta(gymId, opts);
+  return rows;
+}
+
+export async function listFeesWithMeta(
+  gymId: string,
+  opts: { status?: string; search?: string; page?: number; pageSize?: number; limit?: number } = {}
+): Promise<{
+  rows: Array<{
+    id: string;
+    membership_id: string;
+    member_id: string;
+    member_name: string;
+    phone_e164: string;
+    plan_name: string;
+    start_date: string;
+    end_date: string;
+    due_date: string;
+    amount_due_paise: string;
+    amount_paid_paise: string;
+    outstanding_paise: string;
+    status: string;
+  }>;
+  summary: FeeSummary;
+  pagination: PaginationMeta;
+}> {
   return withTenantTx('app', gymId, async (client) => {
-    const params: unknown[] = [gymId];
-    let statusClause = '';
-    if (opts.status && ['unpaid', 'partially_paid', 'paid'].includes(opts.status)) {
-      params.push(opts.status);
-      statusClause = 'AND fo.status = $2';
+    const pageSize = Math.min(Math.max(opts.pageSize ?? opts.limit ?? 50, 1), 500);
+    const page = Math.max(opts.page ?? 1, 1);
+    const offset = (page - 1) * pageSize;
+
+    const filterParams: unknown[] = [gymId];
+    const whereClauses = ['fo.gym_id = $1'];
+    if (opts.status === 'pending') {
+      whereClauses.push("fo.status IN ('unpaid', 'partially_paid')");
+    } else if (opts.status && ['unpaid', 'partially_paid', 'paid'].includes(opts.status)) {
+      filterParams.push(opts.status);
+      whereClauses.push(`fo.status = $${filterParams.length}`);
     }
+    const search = opts.search?.trim().toLowerCase() ?? '';
+    if (search) {
+      filterParams.push(`%${search}%`);
+      whereClauses.push(
+        `(lower(m.full_name) LIKE $${filterParams.length} OR m.phone_e164 LIKE $${filterParams.length})`
+      );
+    }
+    const whereSql = whereClauses.join(' AND ');
+
+    // Authoritative server-side aggregates across ALL matching fee records (never capped at 500!)
+    const aggRes = await client.query(
+      `SELECT
+         COUNT(*)::int AS total_count,
+         COALESCE(SUM(fo.amount_due_paise), 0)::text AS total_due_paise,
+         COALESCE(SUM(fo.amount_paid_paise), 0)::text AS total_paid_paise,
+         COALESCE(SUM(fo.amount_due_paise - fo.amount_paid_paise), 0)::text AS total_outstanding_paise
+       FROM fee_obligations fo
+       JOIN members m ON m.gym_id = fo.gym_id AND m.id = fo.member_id
+       WHERE ${whereSql}`,
+      filterParams
+    );
+
+    // Distinct ledger breakdown: actual net collections vs historical opening balances (never conflated!)
+    const ledgerRes = await client.query(
+      `SELECT
+         COALESCE(SUM(p.amount_paise) FILTER (
+           WHERE p.entry_type = 'manual_payment'
+              OR (p.entry_type = 'reversal' AND orig.entry_type = 'manual_payment')
+         ), 0)::text AS net_collections_paise,
+         COALESCE(SUM(p.amount_paise) FILTER (WHERE p.entry_type = 'opening_balance'), 0)::text AS opening_balances_paise
+       FROM payment_records p
+       LEFT JOIN payment_records orig ON orig.gym_id = p.gym_id AND orig.id = p.reverses_payment_id
+       WHERE p.gym_id = $1`,
+      [gymId]
+    );
+
+    const totalCount = Number(aggRes.rows[0]!.total_count);
+    const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
+    const dataParams = [...filterParams, pageSize, offset];
+    const limitIdx = dataParams.length - 1;
+    const offsetIdx = dataParams.length;
 
     const res = await client.query(
       `SELECT fo.id, fo.membership_id, fo.member_id, fo.amount_due_paise, fo.amount_paid_paise,
@@ -46,13 +139,13 @@ export async function listFees(gymId: string, opts: { status?: string } = {}) {
        FROM fee_obligations fo
        JOIN members m ON m.gym_id = fo.gym_id AND m.id = fo.member_id
        JOIN memberships ms ON ms.gym_id = fo.gym_id AND ms.id = fo.membership_id
-       WHERE fo.gym_id = $1 ${statusClause}
-       ORDER BY fo.due_date DESC, lower(m.full_name) ASC
-       LIMIT 500`,
-      params
+       WHERE ${whereSql}
+       ORDER BY (CASE WHEN fo.status = 'paid' THEN 1 ELSE 0 END) ASC, fo.due_date DESC, lower(m.full_name) ASC
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+      dataParams
     );
 
-    return res.rows.map((r) => {
+    const rows = res.rows.map((r) => {
       const due = BigInt(String(r.amount_due_paise));
       const paid = BigInt(String(r.amount_paid_paise));
       return {
@@ -71,6 +164,24 @@ export async function listFees(gymId: string, opts: { status?: string } = {}) {
         status: String(r.status),
       };
     });
+
+    return {
+      rows,
+      summary: {
+        totalCount,
+        totalDuePaise: serializePaise(String(aggRes.rows[0]!.total_due_paise)),
+        totalPaidPaise: serializePaise(String(aggRes.rows[0]!.total_paid_paise)),
+        totalOutstandingPaise: serializePaise(String(aggRes.rows[0]!.total_outstanding_paise)),
+        netCollectionsPaise: serializePaise(String(ledgerRes.rows[0]!.net_collections_paise)),
+        openingBalancesPaise: serializePaise(String(ledgerRes.rows[0]!.opening_balances_paise)),
+      },
+      pagination: {
+        page: Math.min(page, totalPages),
+        pageSize,
+        totalCount,
+        totalPages,
+      },
+    };
   });
 }
 

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { isNextResponse, isPgUniqueViolation, requireJsonMutation, requireSession } from '@/lib/api-guard';
-import { listMembers, registerMemberWithPlan } from '@/modules/members/service';
+import { listMembersWithMeta, registerMemberWithPlan } from '@/modules/members/service';
 
 const registerMemberSchema = z.object({
   fullName: z.string().trim().min(1).max(120),
@@ -22,9 +22,17 @@ export async function GET(request: NextRequest) {
   const search = request.nextUrl.searchParams.get('search') ?? undefined;
   const status = request.nextUrl.searchParams.get('status') ?? undefined;
   const includeArchived = request.nextUrl.searchParams.get('includeArchived') === 'true';
+  const pageRaw = Number.parseInt(request.nextUrl.searchParams.get('page') ?? '1', 10);
+  const sizeRaw = Number.parseInt(request.nextUrl.searchParams.get('pageSize') ?? '60', 10);
 
-  const members = await listMembers(session.gymId, { search, status, includeArchived });
-  return NextResponse.json({ members });
+  const { rows, counts, pagination } = await listMembersWithMeta(session.gymId, {
+    search,
+    status,
+    includeArchived,
+    page: Number.isInteger(pageRaw) && pageRaw >= 1 ? pageRaw : 1,
+    pageSize: Number.isInteger(sizeRaw) && sizeRaw >= 1 ? sizeRaw : 60,
+  });
+  return NextResponse.json({ members: rows, counts, pagination });
 }
 
 export async function POST(request: NextRequest) {

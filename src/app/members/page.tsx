@@ -15,11 +15,7 @@ import {
   type SimplePlanOption,
 } from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
-import {
-  formatShortDate,
-  getMemberPlateVisual,
-  sortMembersGymNiti,
-} from '@/lib/ui-format';
+import { formatShortDate, getMemberPlateVisual } from '@/lib/ui-format';
 
 interface MemberRow {
   id: string;
@@ -35,6 +31,21 @@ interface MemberRow {
   amount_due_paise: string | null;
   amount_paid_paise: string | null;
   fee_status: string | null;
+}
+
+interface MemberCounts {
+  all: number;
+  active: number;
+  expiring: number;
+  expired: number;
+  scheduled: number;
+}
+
+interface Pagination {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
 }
 
 interface CsvPreviewRow {
@@ -55,15 +66,35 @@ interface CsvPreview {
   rows: CsvPreviewRow[];
 }
 
+type StatusFilter = 'all' | 'active' | 'ending' | 'scheduled' | 'expired';
+
 function MembersContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialFilter = searchParams.get('f');
   const [members, setMembers] = useState<MemberRow[]>([]);
+  const [counts, setCounts] = useState<MemberCounts>({
+    all: 0,
+    active: 0,
+    expiring: 0,
+    expired: 0,
+    scheduled: 0,
+  });
+  const [pagination, setPagination] = useState<Pagination>({
+    page: 1,
+    pageSize: 60,
+    totalCount: 0,
+    totalPages: 1,
+  });
   const [plans, setPlans] = useState<SimplePlanOption[]>([]);
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'ending' | 'expired'>(
-    initialFilter === 'active' || initialFilter === 'ending' || initialFilter === 'expired'
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(
+    initialFilter === 'active' ||
+      initialFilter === 'ending' ||
+      initialFilter === 'scheduled' ||
+      initialFilter === 'expired'
       ? initialFilter
       : 'all'
   );
@@ -85,10 +116,27 @@ function MembersContent() {
     window.setTimeout(() => setToast(null), 2600);
   }
 
-  async function loadAll() {
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedQuery(query.trim());
+      setPage(1);
+    }, 220);
+    return () => window.clearTimeout(t);
+  }, [query]);
+
+  async function loadAll(opts?: { q?: string; st?: StatusFilter; p?: number }) {
+    const q = opts?.q ?? debouncedQuery;
+    const st = opts?.st ?? statusFilter;
+    const p = opts?.p ?? page;
+    const qs = new URLSearchParams();
+    if (q) qs.set('search', q);
+    if (st && st !== 'all') qs.set('status', st === 'ending' ? 'expiring' : st);
+    qs.set('page', String(p));
+    qs.set('pageSize', '60');
+
     try {
       const [mRes, pRes] = await Promise.all([
-        fetch('/api/v1/members'),
+        fetch(`/api/v1/members?${qs.toString()}`),
         fetch('/api/v1/plans'),
       ]);
       if (mRes.status === 401 || pRes.status === 401) {
@@ -97,7 +145,11 @@ function MembersContent() {
       }
       const mJson = await mRes.json();
       const pJson = await pRes.json();
-      if (mRes.ok) setMembers(mJson.members ?? []);
+      if (mRes.ok) {
+        setMembers(mJson.members ?? []);
+        if (mJson.counts) setCounts(mJson.counts);
+        if (mJson.pagination) setPagination(mJson.pagination);
+      }
       if (pRes.ok) setPlans(pJson.plans ?? []);
     } catch {
       showToast('Could not load members');
@@ -105,30 +157,9 @@ function MembersContent() {
   }
 
   useEffect(() => {
-    loadAll();
+    loadAll({ q: debouncedQuery, st: statusFilter, p: page });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const ordered = sortMembersGymNiti(members);
-  const counts = {
-    all: ordered.length,
-    active: ordered.filter((m) => m.effective_status === 'active').length,
-    ending: ordered.filter((m) => m.effective_status === 'expiring').length,
-    expired: ordered.filter((m) => m.effective_status === 'expired').length,
-  };
-
-  const q = query.trim().toLowerCase();
-  const filtered = ordered.filter((m) => {
-    const matchText =
-      !q ||
-      m.full_name.toLowerCase().includes(q) ||
-      m.phone_e164.toLowerCase().includes(q);
-    if (!matchText) return false;
-    if (statusFilter === 'active') return m.effective_status === 'active';
-    if (statusFilter === 'ending') return m.effective_status === 'expiring';
-    if (statusFilter === 'expired') return m.effective_status === 'expired';
-    return true;
-  });
+  }, [debouncedQuery, statusFilter, page]);
 
   async function onCheckCsv() {
     setCsvError(null);
@@ -173,10 +204,15 @@ function MembersContent() {
         big: String(data.importedCount),
         small: data.importedCount === 1 ? 'member added' : 'members added',
       });
-      await loadAll();
+      await loadAll({ p: 1 });
     } finally {
       setCsvBusy(false);
     }
+  }
+
+  function pickStatus(next: StatusFilter) {
+    setStatusFilter(next);
+    setPage(1);
   }
 
   return (
@@ -205,11 +241,7 @@ function MembersContent() {
             >
               Add from list
             </button>
-            <a
-              className="row"
-              href="/api/v1/members/export"
-              onClick={() => setPopOpen(false)}
-            >
+            <a className="row" href="/api/v1/members/export" onClick={() => setPopOpen(false)}>
               Download list
             </a>
           </div>
@@ -244,7 +276,7 @@ function MembersContent() {
               name="mstatus"
               value="all"
               checked={statusFilter === 'all'}
-              onChange={() => setStatusFilter('all')}
+              onChange={() => pickStatus('all')}
             />
             <span>
               All
@@ -257,7 +289,7 @@ function MembersContent() {
               name="mstatus"
               value="active"
               checked={statusFilter === 'active'}
-              onChange={() => setStatusFilter('active')}
+              onChange={() => pickStatus('active')}
             />
             <span>
               <i className="dot" style={{ '--c': '#34C759' } as CSSProperties} />
@@ -271,12 +303,26 @@ function MembersContent() {
               name="mstatus"
               value="ending"
               checked={statusFilter === 'ending'}
-              onChange={() => setStatusFilter('ending')}
+              onChange={() => pickStatus('ending')}
             />
             <span>
               <i className="dot" style={{ '--c': '#FF9500' } as CSSProperties} />
               Ending soon
-              <b className="n" style={{ fontWeight: 500 }}>{counts.ending}</b>
+              <b className="n" style={{ fontWeight: 500 }}>{counts.expiring}</b>
+            </span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="mstatus"
+              value="scheduled"
+              checked={statusFilter === 'scheduled'}
+              onChange={() => pickStatus('scheduled')}
+            />
+            <span>
+              <i className="dot" style={{ '--c': '#0071E3' } as CSSProperties} />
+              Scheduled
+              <b className="n" style={{ fontWeight: 500 }}>{counts.scheduled}</b>
             </span>
           </label>
           <label>
@@ -285,7 +331,7 @@ function MembersContent() {
               name="mstatus"
               value="expired"
               checked={statusFilter === 'expired'}
-              onChange={() => setStatusFilter('expired')}
+              onChange={() => pickStatus('expired')}
             />
             <span>
               <i className="dot" style={{ '--c': '#FF3B30' } as CSSProperties} />
@@ -297,12 +343,12 @@ function MembersContent() {
       </div>
 
       <div className="grid" id="memberlist">
-        {filtered.length === 0 ? (
+        {members.length === 0 ? (
           <p className="empty" style={{ gridColumn: '1/-1', textAlign: 'center' }}>
             No one found
           </p>
         ) : (
-          filtered.map((m) => {
+          members.map((m) => {
             const vis = getMemberPlateVisual({
               effectiveStatus: m.effective_status,
               startDate: m.start_date,
@@ -368,6 +414,30 @@ function MembersContent() {
         )}
       </div>
 
+      {pagination.totalPages > 1 && (
+        <div className="pager">
+          <button
+            type="button"
+            className="btn pill"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            Previous
+          </button>
+          <span className="sub">
+            Page {pagination.page} of {pagination.totalPages} ({pagination.totalCount})
+          </span>
+          <button
+            type="button"
+            className="btn pill"
+            disabled={page >= pagination.totalPages}
+            onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+          >
+            Next
+          </button>
+        </div>
+      )}
+
       {/* Add from list (CSV dry-run preview & commit) */}
       <dialog
         ref={importRef}
@@ -382,11 +452,7 @@ function MembersContent() {
             <div>
               <h2 id="import-t">Add from list</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => importRef.current?.close()}
-              aria-label="Close"
-            >
+            <button type="button" onClick={() => importRef.current?.close()} aria-label="Close">
               <IcoClose />
             </button>
           </div>
@@ -446,7 +512,7 @@ function MembersContent() {
         onClose={() => setAddOpen(false)}
         onAdded={async (memberName) => {
           setOkState({ big: memberName, small: 'Added' });
-          await loadAll();
+          await loadAll({ p: 1 });
         }}
       />
 

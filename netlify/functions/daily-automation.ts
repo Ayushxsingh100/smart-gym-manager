@@ -27,7 +27,9 @@ export default async function handler(): Promise<Response> {
       workerId: 'netlify-daily',
       nowInstant: new Date(),
       maxJobs: 25,
-      timeBudgetMs: 22_000,
+      timeBudgetMs: 25_000,
+      cleanupReserveMs: 4_000, // reserves 4s before 25s + 5s headroom before Netlify 30s hard kill
+      minJobStartBudgetMs: 2_000,
     });
     logEvent('info', 'netlify_daily_automation_completed', { ...result });
     return new Response(JSON.stringify({ ok: true, ...result }), {
