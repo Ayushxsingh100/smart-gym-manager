@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { loadEnvFile } from './lib/env';
 import { closeAllPools } from '@/lib/db';
 import { logEvent } from '@/lib/logger';
@@ -10,8 +12,18 @@ const POLL_INTERVAL_MS = Math.max(
   5_000,
   Number.parseInt(process.env.WORKER_POLL_INTERVAL_MS ?? '30000', 10) || 30_000
 );
+const HEARTBEAT_FILE =
+  process.env.WORKER_HEARTBEAT_FILE ?? path.join(os.tmpdir(), 'gymniti-worker-heartbeat');
 const workerId = `${os.hostname()}-${process.pid}`;
 let stopping = false;
+
+function writeHeartbeat() {
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, String(Date.now()), 'utf8');
+  } catch {
+    // Best-effort heartbeat; never crash worker loop on unwritable temp dir
+  }
+}
 
 async function main() {
   logEvent('info', 'worker_started', { workerId, pollIntervalMs: POLL_INTERVAL_MS });
@@ -30,6 +42,7 @@ async function main() {
         timeBudgetMs: 120_000,
         shouldStop: () => stopping,
       });
+      writeHeartbeat();
       if (result.enqueued > 0 || result.processed > 0) {
         logEvent('info', 'worker_batch_completed', { ...result });
       }

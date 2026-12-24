@@ -2,12 +2,19 @@ import { describe, expect, it } from 'vitest';
 import { buildPoolConfig, resolvePoolMax, resolveSslConfig } from '@/lib/db';
 
 describe('provider-independent PostgreSQL config', () => {
-  it('enables TLS automatically for sslmode=require and verify-full', () => {
+  it('enables verified TLS by default for sslmode=require and verify-full', () => {
     expect(resolveSslConfig('postgresql://u:p@ep-cool.neon.tech/db?sslmode=require', {})).toEqual({
-      rejectUnauthorized: false,
+      rejectUnauthorized: true,
     });
     expect(resolveSslConfig('postgresql://u:p@ep-cool.neon.tech/db?sslmode=verify-full', {})).toEqual({
       rejectUnauthorized: true,
+    });
+    expect(
+      resolveSslConfig('postgresql://u:p@selfsigned.internal/db?sslmode=require', {
+        DATABASE_SSL_REJECT_UNAUTHORIZED: 'false',
+      })
+    ).toEqual({
+      rejectUnauthorized: false,
     });
   });
 
@@ -28,6 +35,6 @@ describe('provider-independent PostgreSQL config', () => {
     const cfg = buildPoolConfig('app', 'postgresql://u:p@host:5432/db?sslmode=require', { NETLIFY: 'true' });
     expect(cfg.max).toBe(2);
     expect(cfg.idleTimeoutMillis).toBe(10_000);
-    expect(cfg.ssl).toEqual({ rejectUnauthorized: false });
+    expect(cfg.ssl).toEqual({ rejectUnauthorized: true });
   });
 });

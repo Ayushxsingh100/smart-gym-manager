@@ -12,7 +12,7 @@ import {
   type CollectTarget,
 } from '@/components/Sheets';
 import { formatInr } from '@/lib/money';
-import { getMemberPlateVisual } from '@/lib/ui-format';
+import { daysDiffIso, getMemberPlateVisual, getTodayIstIso } from '@/lib/ui-format';
 
 interface FeeRow {
   id: string;
@@ -137,10 +137,14 @@ export default function FeesPage() {
               openFees.map((f) => {
                 const paid = BigInt(f.amount_paid_paise);
                 const owed = BigInt(f.outstanding_paise);
+                const todayIst = getTodayIstIso();
+                const remaining = daysDiffIso(todayIst, f.end_date) + 1;
+                const derivedStatus = remaining <= 0 ? 'expired' : remaining <= 7 ? 'expiring' : 'active';
                 const vis = getMemberPlateVisual({
-                  effectiveStatus: 'expiring',
+                  effectiveStatus: derivedStatus,
                   startDate: f.start_date,
                   endDate: f.end_date,
+                  businessDate: todayIst,
                 });
                 return (
                   <div key={f.id} className="row face has open" data-state="unpaid">

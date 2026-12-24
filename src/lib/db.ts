@@ -57,8 +57,10 @@ export function resolveSslConfig(
   }
 
   const ca = env.DATABASE_SSL_CA?.trim();
-  const rejectUnauthorized =
-    explicit === 'verify-full' || urlSslMode === 'verify-full' || urlSslMode === 'verify-ca' || Boolean(ca);
+  // Fail-closed TLS: always verify server certificates by default (works with Neon, RDS, OCI Let's Encrypt).
+  // Only disable verification if explicitly opted out via DATABASE_SSL_REJECT_UNAUTHORIZED=false.
+  const allowInsecure = (env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase() === 'false';
+  const rejectUnauthorized = !allowInsecure;
 
   return {
     rejectUnauthorized,

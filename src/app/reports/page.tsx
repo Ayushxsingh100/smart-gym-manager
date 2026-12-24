@@ -62,10 +62,14 @@ export default function ReportsPage() {
   }
 
   async function loadReports(targetMonth = month) {
+    const [y, m] = targetMonth.split('-').map(Number);
+    const lastDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 28;
+    const fromDate = `${targetMonth}-01`;
+    const toDate = `${targetMonth}-${String(lastDay).padStart(2, '0')}`;
     try {
       const [mRes, rRes, dRes] = await Promise.all([
         fetch(`/api/v1/reports/monthly-collections?month=${encodeURIComponent(targetMonth)}`),
-        fetch(`/api/v1/reports/renewals?fromDate=${targetMonth}-01&toDate=${targetMonth}-31`),
+        fetch(`/api/v1/reports/renewals?fromDate=${fromDate}&toDate=${toDate}`),
         fetch('/api/v1/dashboard'),
       ]);
       if (mRes.status === 401 || rRes.status === 401 || dRes.status === 401) {
