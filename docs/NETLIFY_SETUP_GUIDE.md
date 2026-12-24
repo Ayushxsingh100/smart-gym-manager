@@ -4,7 +4,7 @@
 
 ## 1. Prerequisites
 - Neon database initialized and verified via `npm run db:verify` (`docs/NEON_SETUP_GUIDE.md`).
-- GitHub repo `Ayushxsingh100/smart-gym-manager` pushed with latest commit.
+- GitHub repo `Ayushxsingh100/smart-gym-manager` pushed with staging branch `release/gymniti-v1` (do not deploy real customer data during staging qualification).
 - Note: **Keep production deploys infrequent** (each production deploy consumes **15 of 300 monthly credits**; preview/branch deploys and rollbacks cost **0 credits**).
 
 ## 2. Create Netlify Site
@@ -33,8 +33,8 @@ Set these inside **Netlify → Site configuration → Environment variables** (u
 **NEVER add `DATABASE_URL_ADMIN` or `DATABASE_URL_MIGRATOR` to Netlify!**
 
 ## 4. Scheduled Automation Functions
-- `daily-automation.ts`: runs daily at `30 2 * * *` (**08:00 AM IST**), bounded to **22s** safety budget inside Netlify's **30s** hard cap.
-- `automation-catchup.ts`: runs daily at `30 6 * * *` (**12:00 PM IST**) to drain any retried or missed job.
+- `daily-automation.ts`: runs daily at `30 2 * * *` (**08:00 AM IST**), bounded to **25s** (`4s` cleanup reserve → `21s` usable window, `5s` headroom inside Netlify's **30s** hard cap).
+- `automation-catchup.ts`: runs daily at `30 6 * * *` (**12:00 PM IST**) to drain any retried or missed job (same `25s` / `4s` reserve budget).
 - Both close all DB pools in `finally` and emit structured JSON logs with automatic secret redaction.
 - **Limitation:** Netlify Free retains logs for **1 day** only. Check job execution history in PostgreSQL (`background_jobs`, `job_execution_logs`) for durable history.
 

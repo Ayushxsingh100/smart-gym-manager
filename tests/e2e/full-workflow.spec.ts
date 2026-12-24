@@ -243,7 +243,7 @@ test('GymNiti full V1 owner workflow, reversal, archive, search, WhatsApp remind
     `name,phone,plan,start_date,opening_paid\nCSV Archive Target,${csvPhone},Monthly,${addDays(todayIst, -5)},700`
   );
   await page.getByRole('button', { name: 'Check' }).click();
-  await expect(page.locator('#import').getByText('CSV Archive Target')).toBeVisible();
+  await expect(page.locator('#import').getByText('CSV Archive Target', { exact: true })).toBeVisible();
   await page.locator('#import').getByRole('button', { name: 'Add 1' }).click();
   await expect(page.locator('#import')).toBeHidden();
   await expect(page.locator('#ok')).toBeHidden();
