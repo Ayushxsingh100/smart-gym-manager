@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runAutomationBatch } from '@/automation/runner';
-import { DeadlineExceededError, type ClaimedJob, type JobExecutionBudget } from '@/automation/worker';
+import {
+  connectWithBudget,
+  DeadlineExceededError,
+  type ClaimedJob,
+  type JobExecutionBudget,
+} from '@/automation/worker';
 
 function makeJob(id: string): ClaimedJob {
   return {
@@ -134,5 +139,36 @@ describe('provider-independent automation batch runner (budgets forwarded everyw
     );
     expect(res.processed).toBe(1);
     expect(res.stoppedReason).toBe('shutdown');
+  });
+
+  it('connectWithBudget aborts occupied pool on deadline and releases late-arriving client', async () => {
+    let released = false;
+    let resolveLate!: (c: { release: () => void }) => void;
+    const slowConnect = () =>
+      new Promise<{ release: () => void }>((resolve) => {
+        resolveLate = resolve;
+      });
+
+    const budget: JobExecutionBudget = {
+      deadlineEpochMs: Date.now() + 200,
+      statementTimeoutMs: 200,
+      lockTimeoutMs: 200,
+    };
+
+    const t0 = Date.now();
+    await expect(connectWithBudget(slowConnect, budget, 'claim_connect')).rejects.toBeInstanceOf(
+      DeadlineExceededError
+    );
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(600);
+
+    // Simulate the occupied pool finally freeing a client after timeout -> must auto-release
+    resolveLate({
+      release: () => {
+        released = true;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(released).toBe(true);
   });
 });

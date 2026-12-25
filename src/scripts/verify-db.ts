@@ -62,11 +62,12 @@ const DEFINER_FUNCTIONS = [
 
 async function main() {
   const adminUrl = process.env.DATABASE_URL_ADMIN ?? process.env.DATABASE_URL_MIGRATOR;
+  const urlRole = process.env.DATABASE_URL_ADMIN ? 'admin' : 'migrator';
   if (!adminUrl) {
     throw new Error('DATABASE_URL_ADMIN (or DATABASE_URL_MIGRATOR) is required for db:verify.');
   }
 
-  const pool = new Pool({ ...buildPoolConfig('migrator', adminUrl), max: 1 });
+  const pool = new Pool({ ...buildPoolConfig(urlRole, adminUrl), max: 1 });
   const client = await pool.connect();
   const failures: string[] = [];
 
@@ -182,15 +183,39 @@ async function main() {
       if (fn.public_exec) failures.push(`Function ${fn.proname} executable by PUBLIC`);
     }
 
-    // 9. Database size & ledger totals (non-PII operational summary)
+    // 9. Database size & optional non-PII ledger summary
+    //    (A non-superuser role without BYPASSRLS or table SELECT cannot aggregate across tenants under FORCE RLS;
+    //     all 8 security invariant checks above remain strictly fail-closed.)
     const sizeRes = await client.query('SELECT pg_catalog.pg_database_size(current_database())::bigint AS bytes');
     const sizeMb = (Number(sizeRes.rows[0]!.bytes) / (1024 * 1024)).toFixed(2);
     console.log(`[verify-db] Database size: ${sizeMb} MiB`);
 
-    const ledgerRes = await client.query(
-      'SELECT entry_type, COUNT(*)::int AS cnt, COALESCE(SUM(amount_paise), 0)::text AS sum_paise FROM payment_records GROUP BY entry_type ORDER BY entry_type'
+    const privRes = await client.query(
+      `SELECT current_user AS usr,
+              pg_catalog.has_table_privilege(current_user, 'public.payment_records', 'SELECT') AS can_select,
+              COALESCE(r.rolsuper OR r.rolbypassrls, false) AS can_bypass_rls
+       FROM pg_catalog.pg_roles r
+       WHERE r.rolname = current_user`
     );
-    console.log('[verify-db] Ledger summary:', JSON.stringify(ledgerRes.rows));
+    const pr = privRes.rows[0];
+    if (pr && pr.can_select && pr.can_bypass_rls) {
+      try {
+        const ledgerRes = await client.query(
+          'SELECT entry_type, COUNT(*)::int AS cnt, COALESCE(SUM(amount_paise), 0)::text AS sum_paise FROM payment_records GROUP BY entry_type ORDER BY entry_type'
+        );
+        console.log('[verify-db] Ledger summary:', JSON.stringify(ledgerRes.rows));
+      } catch (err) {
+        if ((err as { code?: string })?.code === '42501') {
+          console.log('[verify-db] Ledger summary skipped (insufficient privilege 42501 under non-superuser RLS; verify totals via per-gym session or operator dump).');
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      console.log(
+        `[verify-db] Ledger summary skipped (role '${String(pr?.usr ?? 'unknown')}' lacks cross-tenant read/bypass under FORCE RLS; expected for least-privilege non-superuser verification).`
+      );
+    }
 
     if (failures.length > 0) {
       console.error('[verify-db] FAILURES:');

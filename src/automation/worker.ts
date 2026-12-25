@@ -45,16 +45,57 @@ export function computeRetryDelayMinutes(attemptNumber: number): number {
   return BACKOFF_MINUTES[idx]!;
 }
 
-function getRemainingMs(budget?: JobExecutionBudget): number | null {
-  if (!budget) return null;
-  return budget.deadlineEpochMs - Date.now();
-}
-
-function assertBudget(budget: JobExecutionBudget | undefined, phase: string): void {
-  const rem = getRemainingMs(budget);
-  if (rem !== null && rem < MIN_TX_MS) {
+/**
+ * Acquires a pooled connection bounded by the remaining job budget.
+ * - Clears its timer immediately on settle (zero dangling timers).
+ * - If the pool is occupied past the deadline, fails with DeadlineExceededError
+ *   and immediately releases any late-arriving client (zero connection leaks,
+ *   zero unhandled rejections).
+ */
+export async function connectWithBudget<T extends { release: (err?: boolean | Error) => void }>(
+  connector: () => Promise<T>,
+  budget: JobExecutionBudget | undefined,
+  phase: string
+): Promise<T> {
+  if (!budget) {
+    return connector();
+  }
+  const rem = budget.deadlineEpochMs - Date.now();
+  if (rem < MIN_TX_MS) {
     throw new DeadlineExceededError(phase);
   }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new DeadlineExceededError(phase));
+    }, rem);
+
+    connector().then(
+      (client) => {
+        clearTimeout(timer);
+        if (settled) {
+          try {
+            client.release();
+          } catch {
+            // already released or destroyed
+          }
+          return;
+        }
+        settled = true;
+        resolve(client);
+      },
+      (err) => {
+        clearTimeout(timer);
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -123,8 +164,7 @@ export async function enqueueMissingDailyJobs(
   nowInstant: Date = new Date(),
   budget?: JobExecutionBudget
 ): Promise<number> {
-  assertBudget(budget, 'enqueue_connect');
-  const client = await getPool('worker').connect();
+  const client = await connectWithBudget(() => getPool('worker').connect(), budget, 'enqueue_connect');
   let broken = false;
   try {
     await client.query('BEGIN');
@@ -178,7 +218,6 @@ export async function claimNextJob(
   filter?: { id?: string; gymId?: string; jobType?: ClaimedJob['job_type'] },
   budget?: JobExecutionBudget
 ): Promise<ClaimedJob | null> {
-  assertBudget(budget, 'claim_connect');
   const leaseToken = generateUuid();
   const params: unknown[] = [workerId, leaseToken];
   const extraClauses: string[] = [];
@@ -197,7 +236,7 @@ export async function claimNextJob(
   }
 
   const filterSql = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
-  const client = await getPool('worker').connect();
+  const client = await connectWithBudget(() => getPool('worker').connect(), budget, 'claim_connect');
   let broken = false;
   try {
     await client.query('BEGIN');
@@ -272,9 +311,8 @@ export async function executeClaimedJob(
   nowInstant: Date = new Date(),
   budget?: JobExecutionBudget
 ): Promise<JobExecutionOutcome> {
-  assertBudget(budget, 'execute_connect');
   const logId = generateUuid();
-  const client = await getPool('worker').connect();
+  const client = await connectWithBudget(() => getPool('worker').connect(), budget, 'execute_connect');
   let committed = false;
   let broken = false;
 
