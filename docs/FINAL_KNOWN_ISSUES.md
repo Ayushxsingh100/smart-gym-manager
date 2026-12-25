@@ -1,10 +1,23 @@
-# Final Known Issues & Technical Debt
+# Final Known Issues & Open Items (Post-`6b9bb42` / `release/gymniti-v1`)
 
-| ID | Severity | Area | Description | Status / Mitigation |
+> Updated to reflect the remediated codebase (`6b9bb42` / `release/gymniti-v1`). Previously resolved items are listed separately at the bottom for audit continuity.
+
+## Open Items Requiring Live Cloud / Owner Execution
+
+| ID | Severity | Area | Description | Mitigation / Next Action |
 |---|---|---|---|---|
-| **KI-01** | High (Blocker) | Environment | PostgreSQL 15+ is not installed on the development machine (`psql`, service, Docker absent). Migrations, live RLS/DB integration tests, E2E, screenshots, and backup/restore drill are blocked. | Owner installs PostgreSQL 16 via `winget` and runs `npm run db:migrate` + `npm run test:integration`. |
-| **KI-02** | High (Transitive) | Dependencies | `postcss` high advisory bundled inside `next@15.5.31` (fix requires semver major `next@16.5.3`). | Mitigated in practice: app does not compile untrusted user CSS. Evaluate `next@16` upgrade post-DB verification. |
-| **KI-03** | Critical (Dev-only) | Dependencies | `vitest@3.2.7` / `tinypool` critical advisories (fix requires semver major `vitest@5.1.2`). | Dev-only test runner; never shipped in production runtime. Evaluate `vitest@5` upgrade post-DB verification. |
-| **KI-04** | Medium | Commercial Deployment | No single verified ₹0 always-on, commercial-TOS-compliant, backup-capable public host exists (Vercel Hobby prohibits commercial use; Render Free Postgres expires in 30d; Supabase Free pauses in 7d with 0-day backups). | Keep local during pilot; budget modest VPS/managed DB (~₹400–₹1,000/mo) with owner approval before paying customers. |
-| **KI-05** | Low | Pagination | `listMembers`, `listFees`, and `listFollowUps` use `LIMIT 500` rather than cursor pagination. | Sufficient for single independent local gyms; add cursor pagination if any gym exceeds 500 active/historical rows. |
-| **KI-06** | Low | Licensing | 14 optional transitive `@img/sharp-*` packages carry `LGPL-3.0-or-later` (unused by `/api/v1/gym/logo`). | Documented in `THIRD_PARTY_NOTICES.md`. |
+| **KI-01** | High (Release Gate) | Cloud Staging Qualification | Live Neon Free (`neondb_owner`) compatibility for `db:bootstrap`, `db:migrate`, `db:finalize`, and `db:verify` has not yet been executed against a real managed Neon PostgreSQL 16 instance. | Follow [STAGING_QUALIFICATION_GUIDE.md](STAGING_QUALIFICATION_GUIDE.md). If Neon rejects any role/owner/grant step, report the exact PG error — never weaken RLS. |
+| **KI-02** | High (Release Gate) | Local Tooling Gap | `psql`, `pg_dump`, `pg_restore`, `docker`, and `age` are not installed on the current Windows development machine. New PG regressions added in `6b9bb42` (`DB_POOL_MAX_WORKER=1`, lock-contention deadline cancellation, filtered-fee account-wide totals, `opening_balance` reversal), encrypted backup/restore drill, Docker smoke test, and E2E on `3c54097` need an environment with PG 16 + `age` + Docker. | Run in CI, a Linux/Docker box, or after installing PostgreSQL 16 client tools + `age`. |
+| **KI-03** | Medium | Serverless Cold Starts | Netlify serverless functions use a default `connectionTimeoutMillis` of `5000ms` (`src/lib/db.ts`). Neon Free scales to zero when idle; first wake-up may occasionally approach or exceed 5s. | Measure actual cold-start latency during staging qualification and tune only if reproduced. |
+| **KI-04** | Medium | Free-Tier Commercial Limits | Neon Free (short PITR, compute/storage caps) and Netlify Free (300 monthly credits, 1-day logs, 30s scheduled-function hard cap) are suitable for staging and a tiny pilot — not unbounded growth. | Monitor weekly usage and schedule off-host encrypted backups. Plan migration to Oracle Cloud Always Free / Docker + self-managed PostgreSQL before scaling ([ORACLE_CLOUD_MIGRATION_RUNBOOK.md](ORACLE_CLOUD_MIGRATION_RUNBOOK.md)). |
+| **KI-05** | Low | Licensing | 14 optional transitive `@img/sharp-*` packages carry `LGPL-3.0-or-later` (unused by `/api/v1/gym/logo`). | Documented in `THIRD_PARTY_NOTICES.md` / `ZERO_COST_AUDIT.md`. |
+| **KI-06** | Low | Legal / Privacy | DPDP Act 2023 privacy notice, member consent wording, and retention policy review remain pending before live customer onboarding. | Complete owner/legal review prior to storing real customer data. |
+
+## Previously Resolved Items (Closed by `6b9bb42`)
+
+- **Closed:** `postcss` / `next@15.5.31` high advisory → upgraded to `next@16.5.3` (`npm audit` & `npm audit --omit=dev`: **0 vulnerabilities**).
+- **Closed:** `vitest@3.2.7` / `tinypool` critical dev advisory → upgraded to `vitest@5.1.2` (**0 vulnerabilities**).
+- **Closed:** `LIMIT 500` cap distorting fee totals → replaced with authoritative server-side aggregates + pagination (`listFeesWithMeta` keeps account-wide totals separate from filtered counts).
+- **Closed:** `DB_POOL_MAX_WORKER=1` connection exhaustion, unforwarded automation deadlines, `pg.Client` URL SSL overrides, CRLF backup/restore scripts, and `opening_balance` reversal totals → fixed in `6b9bb42`.
+- **Closed:** Mobile horizontal overflow at `320`/`360`/`390`/`768`/`1280px` → fixed in `fb3f15f`.
+- **Closed:** Ambiguous desktop E2E CSV preview selector → changed to `{ exact: true }` in `3c54097` (`release/gymniti-v1`).
